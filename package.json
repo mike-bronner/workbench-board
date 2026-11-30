@@ -1,0 +1,39 @@
+{
+	"name": "workbench-board",
+	"version": "0.0.0",
+	"description": "An MCP server that lets dev-team agents work a GitHub Projects board.",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/mike-bronner/workbench-board.git"
+	},
+	"type": "module",
+	"bin": {
+		"workbench-board": "dist/cli.js"
+	},
+	"files": [
+		"dist"
+	],
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+		"build": "tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"lint": "biome check .",
+		"pretest": "npm run build",
+		"test": "vitest run",
+		"prepack": "npm run build"
+	},
+	"dependencies": {
+		"@modelcontextprotocol/server": "2.4.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.9",
+		"@modelcontextprotocol/client": "2.4.0",
+		"@types/node": "24.19.4",
+		"typescript": "7.0.2",
+		"vitest": "5.1.2"
+	}
+}
