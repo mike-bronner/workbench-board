@@ -1,0 +1,88 @@
+boards:
+  - owner: acme
+    ownerType: organization
+    project: 4
+    repos: [acme/api, acme/web]
+    statuses:
+      triage: Inbox
+      backlog: Backlog
+      development: In progress
+      review: In review
+      done: Done
+  - owner: globex
+    ownerType: organization
+    project: 12
+    repos: [globex/portal]
+    statuses:
+      triage: New
+      backlog: Ready
+      development: Doing
+      review: Code review
+      done: Shipped
+
+identities:
+  triage-app:
+    mode: app
+    appId: 1001
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: triage-app
+      env: TRIAGE_APP_KEY
+  build-app:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: build-app
+      env: BUILD_APP_KEY
+  review-app:
+    mode: app
+    appId: 1003
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: review-app
+      env: REVIEW_APP_KEY
+  build-token:
+    mode: token
+    env: BUILD_TOKEN
+    login: jdoe
+  review-token:
+    mode: token
+    env: REVIEW_TOKEN
+    login: jdoe-review
+
+roles:
+  lestrade:
+    kind: triage
+    identity: triage-app
+    fallback: build-token
+    transitions:
+      - from: triage
+        to: backlog
+  watson:
+    kind: build
+    identity: build-app
+    fallback: build-token
+    transitions:
+      - from: backlog
+        to: development
+      - from: development
+        to: review
+  holmes:
+    kind: review
+    identity: review-app
+    fallback: review-token
+    transitions:
+      - from: review
+        to: done
+      - from: review
+        to: development
+
+claims:
+  staleAfterMinutes: 240
+
+flare:
+  Acme API: acme/api
