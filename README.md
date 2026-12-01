@@ -24,6 +24,7 @@ npx -y github:mike-bronner/workbench-board#<tag>
 
 - **First start:** npx clones the repository at the ref and compiles the server from source. This takes some seconds. npx caches the result, so later starts with the same ref are fast.
 - **Why the ref is pinned:** npx runs the code that the ref names, as you, with your gh login and your Keychain. A branch such as `main` can run different code on the next start. A tag changes only when someone moves it, and a full commit SHA never changes.
+- **Dependencies:** npx installs the exact package versions in `npm-shrinkwrap.json`, the same tree the tests ran against.
 - **Releases** are git tags, each with a GitHub release: https://github.com/mike-bronner/workbench-board/releases. To update, change the ref and restart the client.
 - **Never run the bare name from npm.** This project publishes no npm package, so a package named `workbench-board` on npm, if one appears, is not this project.
 
@@ -334,9 +335,21 @@ npm run lint
 npm test
 ```
 
-The Action runs the bundle in `action/index.js`, which the repository commits. After you change the source, rebuild it with `npm run build:action` and commit it with the change. CI rebuilds it and fails when the committed bundle differs. The package that npx installs holds only `dist`, so it leaves the bundle out. `package.json` is marked private, so `npm publish` refuses it.
+The Action runs the bundle in `action/index.js`, which the repository commits. After you change the source, rebuild it with `npm run build:action` and commit it with the change. CI rebuilds it and fails when the committed bundle differs. The package that npx installs holds only `dist` and the runtime dependencies, so it leaves `action/index.js` out. `package.json` is marked private, so `npm publish` refuses it.
 
 `npm test` builds the server first, then starts the built CLI and talks to it over stdio. The tests cannot run gh, read the Keychain or reach the network: `test/setup.ts` points `PATH` nowhere and makes `fetch` fail, so a test that forgets a fake fails instead of using your credentials.
+
+### Update dependencies
+
+`npm-shrinkwrap.json` is the only lockfile. It pins every package, for CI, for a clone and for npx.
+
+- **Add or change a runtime dependency:** `npm install --save-exact --save-bundle <name>@<version>`.
+- **Add or change a dev dependency:** `npm install --save-exact --save-dev <name>@<version>`.
+- **Refresh the packages that the direct dependencies pull in:** `npm update`.
+- **Remove a dependency:** `npm uninstall <name>`.
+- Then run the checks above, and commit `package.json` and `npm-shrinkwrap.json` together.
+- Every runtime dependency must stay in `bundleDependencies`. npm ignores the lockfile of a package it installs from git, so the bundle is what carries the pinned tree into an npx install.
+- `npm test` fails when `package.json` and `npm-shrinkwrap.json` disagree, or a runtime package is outside the bundle. `npm ci` fails on a disagreement too.
 
 ## License
 
