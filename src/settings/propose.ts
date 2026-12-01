@@ -24,7 +24,12 @@ const states = [
 	{
 		state: "backlog",
 		column: "Backlog",
-		names: ["backlog", "ready", "todo", "to do", "up next"],
+		names: ["backlog"],
+	},
+	{
+		state: "ready",
+		column: "Ready",
+		names: ["ready", "todo", "to do", "up next", "ready for development"],
 	},
 	{
 		state: "development",
@@ -35,6 +40,16 @@ const states = [
 		state: "review",
 		column: "In review",
 		names: ["in review", "review", "code review", "needs review"],
+	},
+	{
+		state: "approved",
+		column: "Approved",
+		names: ["approved", "accepted", "ready to merge", "ready for merge"],
+	},
+	{
+		state: "escalated",
+		column: "Escalated",
+		names: ["escalated", "blocked", "on hold", "needs input"],
 	},
 	{
 		state: "done",
@@ -127,22 +142,33 @@ export function buildProposal(input: ProposalInput) {
 				lestrade: {
 					kind: "triage",
 					identity: build,
-					transitions: [{ from: "triage", to: "backlog" }],
+					transitions: [
+						{ from: "triage", to: "backlog" },
+						{ from: "triage", to: "escalated" },
+					],
 				},
 				watson: {
 					kind: "build",
 					identity: build,
+					lane: ["ready", "development"],
 					transitions: [
-						{ from: "backlog", to: "development" },
+						{ from: "ready", to: "development" },
 						{ from: "development", to: "review" },
+						{ from: "development", to: "triage" },
+						{ from: "approved", to: "review" },
+						{ from: "ready", to: "escalated" },
+						{ from: "development", to: "escalated" },
+						{ from: "review", to: "escalated" },
+						{ from: "approved", to: "escalated" },
 					],
 				},
 				holmes: {
 					kind: "review",
 					identity: review,
 					transitions: [
-						{ from: "review", to: "done" },
+						{ from: "review", to: "approved" },
 						{ from: "review", to: "development" },
+						{ from: "review", to: "escalated" },
 					],
 				},
 			},

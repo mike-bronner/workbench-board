@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { createServer } from "../src/server.js";
 import { parseSettings } from "../src/settings/load.js";
+import { mapColumns } from "../src/settings/propose.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
@@ -183,7 +184,14 @@ function surveyRoute(
 	};
 }
 
-const orgColumns = ["Inbox", "Ready", "In Progress", "Blocked", "Done"];
+const orgColumns = [
+	"Inbox",
+	"Ready",
+	"In Progress",
+	"Blocked",
+	"Someday",
+	"Done",
+];
 
 function orgBoard(pages: Page[] = [{ repos: ["acme/api"] }]) {
 	return fake({
@@ -215,19 +223,22 @@ describe("propose_settings", () => {
 		expect(proposal.status_field).toBe("single_select");
 		expect(proposal.states).toEqual([
 			{ state: "triage", column: "Inbox", on_board: true },
-			{ state: "backlog", column: "Ready", on_board: true },
+			{ state: "backlog", column: "Backlog", on_board: false },
+			{ state: "ready", column: "Ready", on_board: true },
 			{ state: "development", column: "In Progress", on_board: true },
 			{ state: "review", column: "In review", on_board: false },
+			{ state: "approved", column: "Approved", on_board: false },
+			{ state: "escalated", column: "Blocked", on_board: true },
 			{ state: "done", column: "Done", on_board: true },
 		]);
-		expect(proposal.unmapped_columns).toEqual(["Blocked"]);
+		expect(proposal.unmapped_columns).toEqual(["Someday"]);
 		expect(proposal.repos_on_board).toEqual(["acme/api", "acme/web"]);
 		expect(proposal.other_owner_repos).toEqual(["other/lib"]);
 		expect(proposal.all_items_read).toBe(true);
 		expect(proposal.notes).toEqual(
 			expect.arrayContaining([
-				'The board has no column for review, so the proposal names "In review". After the settings are merged, setup_board adds it.',
-				'No state maps to the column "Blocked". Items there have no state, so no role moves them.',
+				'The board has no column for backlog, review, approved, so the proposal names "Backlog", "In review", "Approved". After the settings are merged, setup_board adds them.',
+				'No state maps to the column "Someday". Items there have no state, so no role moves them.',
 				"Items from other/lib are on the board. A settings file governs only its own owner, so they are left out.",
 			]),
 		);
@@ -239,9 +250,12 @@ describe("propose_settings", () => {
 				repos: ["acme/api", "acme/web"],
 				statuses: {
 					triage: "Inbox",
-					backlog: "Ready",
+					backlog: "Backlog",
+					ready: "Ready",
 					development: "In Progress",
 					review: "In review",
+					approved: "Approved",
+					escalated: "Blocked",
 					done: "Done",
 				},
 			},
@@ -298,22 +312,33 @@ describe("propose_settings", () => {
 			lestrade: {
 				kind: "triage",
 				identity: "build-app",
-				transitions: [{ from: "triage", to: "backlog" }],
+				transitions: [
+					{ from: "triage", to: "backlog" },
+					{ from: "triage", to: "escalated" },
+				],
 			},
 			watson: {
 				kind: "build",
 				identity: "build-app",
+				lane: ["ready", "development"],
 				transitions: [
-					{ from: "backlog", to: "development" },
+					{ from: "ready", to: "development" },
 					{ from: "development", to: "review" },
+					{ from: "development", to: "triage" },
+					{ from: "approved", to: "review" },
+					{ from: "ready", to: "escalated" },
+					{ from: "development", to: "escalated" },
+					{ from: "review", to: "escalated" },
+					{ from: "approved", to: "escalated" },
 				],
 			},
 			holmes: {
 				kind: "review",
 				identity: "review-app",
 				transitions: [
-					{ from: "review", to: "done" },
+					{ from: "review", to: "approved" },
 					{ from: "review", to: "development" },
+					{ from: "review", to: "escalated" },
 				],
 			},
 		});
@@ -325,7 +350,7 @@ describe("propose_settings", () => {
 		expect(proposal.proposal.flare).toEqual({});
 		expect(proposal.lanes).toEqual({
 			lestrade: ["triage"],
-			watson: ["backlog", "development"],
+			watson: ["ready", "development"],
 			holmes: ["review"],
 		});
 		expect(proposal.fields).toEqual({ "acme#4": { priority: "Priority" } });
@@ -422,9 +447,12 @@ describe("propose_settings", () => {
 		expect(proposal.proposal.boards[0].ownerType).toBe("user");
 		expect(proposal.proposal.boards[0].statuses).toEqual({
 			triage: "Triage",
-			backlog: "Todo",
+			backlog: "Backlog",
+			ready: "Todo",
 			development: "In Progress",
 			review: "In review",
+			approved: "Approved",
+			escalated: "Escalated",
 			done: "Done",
 		});
 		expect(Object.keys(proposal.proposal.identities)).toEqual([
@@ -435,6 +463,101 @@ describe("propose_settings", () => {
 		expect(proposal.notes).toContain(
 			"An App cannot reach a user-owned board, so the proposal uses token identities.",
 		);
+	});
+
+	it("names the ready, approved and escalated columns as missing on a board with the five older columns", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: surveyRoute(
+					"User",
+					["Triage", "Backlog", "In progress", "In review", "Done"],
+					[{ repos: ["solo/app"] }],
+					"solo",
+				),
+			},
+		});
+
+		const proposal = (
+			await call("propose_settings", { owner: "solo", project: 3 })
+		).json();
+
+		expect(proposal.states).toEqual([
+			{ state: "triage", column: "Triage", on_board: true },
+			{ state: "backlog", column: "Backlog", on_board: true },
+			{ state: "ready", column: "Ready", on_board: false },
+			{ state: "development", column: "In progress", on_board: true },
+			{ state: "review", column: "In review", on_board: true },
+			{ state: "approved", column: "Approved", on_board: false },
+			{ state: "escalated", column: "Escalated", on_board: false },
+			{ state: "done", column: "Done", on_board: true },
+		]);
+		expect(proposal.unmapped_columns).toEqual([]);
+		expect(proposal.notes).toContain(
+			'The board has no column for ready, approved, escalated, so the proposal names "Ready", "Approved", "Escalated". After the settings are merged, setup_board adds them.',
+		);
+		expect(parseSettings(proposal.file).boards[0]?.statuses).toEqual({
+			triage: "Triage",
+			backlog: "Backlog",
+			ready: "Ready",
+			development: "In progress",
+			review: "In review",
+			approved: "Approved",
+			escalated: "Escalated",
+			done: "Done",
+		});
+	});
+
+	it("maps every state on a board with all eight columns, and the loader accepts the file", async () => {
+		const columns = [
+			"Triage",
+			"Backlog",
+			"Ready",
+			"In progress",
+			"In review",
+			"Approved",
+			"Escalated",
+			"Done",
+		];
+		fake({
+			graphql: {
+				SurveyBoard: surveyRoute(
+					"User",
+					columns,
+					[{ repos: ["solo/app"] }],
+					"solo",
+				),
+			},
+		});
+
+		const proposal = (
+			await call("propose_settings", { owner: "solo", project: 3 })
+		).json();
+
+		expect(
+			proposal.states.map(
+				({ column, on_board }: { column: string; on_board: boolean }) => [
+					column,
+					on_board,
+				],
+			),
+		).toEqual(columns.map((column) => [column, true]));
+		expect(proposal.unmapped_columns).toEqual([]);
+		expect(
+			proposal.notes.filter((note: string) =>
+				note.startsWith("The board has no column"),
+			),
+		).toEqual([]);
+		const settings = parseSettings(proposal.file);
+		expect(settings.roles.watson?.lane).toEqual(["ready", "development"]);
+		expect(settings.roles.holmes?.transitions).not.toContainEqual({
+			from: "review",
+			to: "done",
+		});
+		expect(proposal.lanes).toEqual({
+			lestrade: ["triage"],
+			watson: ["ready", "development"],
+			holmes: ["review"],
+		});
 	});
 
 	it("refuses Apps on a user-owned board", async () => {
@@ -504,7 +627,7 @@ describe("propose_settings", () => {
 			"The board has no Status field. After the settings are merged, setup_board creates it with every column.",
 		);
 		expect(proposal.notes).toContain(
-			'The board has no column for triage, backlog, development, review, done, so the proposal names "Triage", "Backlog", "In progress", "In review", "Done". After the settings are merged, setup_board adds them.',
+			'The board has no column for triage, backlog, ready, development, review, approved, escalated, done, so the proposal names "Triage", "Backlog", "Ready", "In progress", "In review", "Approved", "Escalated", "Done". After the settings are merged, setup_board adds them.',
 		);
 	});
 
@@ -1359,4 +1482,87 @@ describe("settings tools in CI", () => {
 			});
 		}
 	}
+});
+
+describe("mapColumns", () => {
+	it.each([
+		[
+			[
+				"Needs triage",
+				"Backlog",
+				"To do",
+				"Doing",
+				"Code review",
+				"Ready to merge",
+				"On hold",
+				"Shipped",
+			],
+		],
+		[
+			[
+				"untriaged",
+				"BACKLOG",
+				"Up next",
+				"WIP",
+				"Needs review",
+				"Accepted",
+				"Needs input",
+				"Closed",
+			],
+		],
+		[
+			[
+				"New",
+				"Backlog",
+				"Todo",
+				"In development",
+				"Review",
+				"Ready for merge",
+				"Blocked",
+				"Released",
+			],
+		],
+		[
+			[
+				"Inbox",
+				"Backlog",
+				"Ready for development",
+				"In progress",
+				"In review",
+				"Approved",
+				"Escalated",
+				"Completed",
+			],
+		],
+	])(
+		"maps the common column names %j to the eight states in order",
+		(columns) => {
+			const mapped = mapColumns(columns);
+
+			expect(Object.keys(mapped.statuses)).toEqual([
+				"triage",
+				"backlog",
+				"ready",
+				"development",
+				"review",
+				"approved",
+				"escalated",
+				"done",
+			]);
+			expect(Object.values(mapped.statuses)).toEqual(columns);
+			expect(mapped.added).toEqual([]);
+			expect(mapped.unmapped).toEqual([]);
+		},
+	);
+
+	it("maps Ready to the ready state and proposes a new Backlog column", () => {
+		const mapped = mapColumns(["Ready"]);
+
+		expect(mapped.statuses.ready).toBe("Ready");
+		expect(mapped.statuses.backlog).toBe("Backlog");
+		expect(mapped.added).toContainEqual({
+			state: "backlog",
+			column: "Backlog",
+		});
+	});
 });

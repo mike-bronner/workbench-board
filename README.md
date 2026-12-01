@@ -123,7 +123,7 @@ A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anythi
 
 **An item with no Status is in the first state.** An item whose Status is empty counts as the first logical state in its board's `statuses` map, in the order the settings file lists them. In the settings example above, that is `triage`. This holds for `get_item`, for `list_items` by state or lane, for `next_items`, and for `move_item`. An item whose Status is set but maps to no logical state has no logical state.
 
-Every tool but the setup and settings tools takes a `role`, and acts as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
+Every tool but `describe_board` and the setup and settings tools takes a `role`, and acts as that role's identity. `describe_board` takes no `role`. It takes only an optional `repo` or `owner`, not both, and describes every role. An item is named `owner/repo#number`, for an issue or a pull request.
 
 - `get_item` returns the item, its board field values, the board's field catalog, the owner's issue types in `issue_types` and the repository's single-select issue fields in `issue_fields`. Both issue catalogs are `null` on a user-owned repository. When GitHub cannot list one, it is `null` and an `issue_types_error` or `issue_fields_error` says why. A repository on no configured board, or an item that is not on its board, is a normal answer with `found: false` and a `reason`. With `blockers: true` it adds the issues that block the item. `has_open_blockers` is `null` when it is not known, and `null` means do not proceed.
 - `list_items` lists items across every loaded board. Select them by logical `states`, or by a role's `lane`: the states its `lane` names, or else the states its transitions start from. Each board's own Status columns are used. Filter by `status` columns (`null` for no status) and by `labels` (any of them), and set `limit` (1 to 100, 25 by default), `order` (`newest` or `oldest`) and `owner`. When no board is loaded yet, it says so and asks for an `owner` or `WORKBENCH_BOARD_OWNERS`, and it names any owner whose settings did not load.
@@ -199,9 +199,24 @@ It never renames, reorders, retypes or deletes an existing field, option or issu
 
 `propose_settings` reads a board, by `owner` and `project`, and proposes settings for it. The answer is data that an agent shows the person and adjusts with them:
 
-- `states` maps the logical states `triage`, `backlog`, `development`, `review` and `done` to the board's own Status columns, matched by common names in any case, such as Inbox, Ready, Todo, In progress, In review and Done. A state with no matching column gets a new column name, with `on_board: false`. `setup_board` adds that column after the settings are merged. `unmapped_columns` names each board column that no state maps to.
+- `states` maps the eight logical states `triage`, `backlog`, `ready`, `development`, `review`, `approved`, `escalated` and `done` to the board's own Status columns, in that order, matched by common names in any case:
+  - `triage`: Triage, Inbox, New, Needs triage or Untriaged.
+  - `backlog`: Backlog.
+  - `ready`: Ready, Todo, To do, Up next or Ready for development.
+  - `development`: In progress, In development, Development, Doing or WIP.
+  - `review`: In review, Review, Code review or Needs review.
+  - `approved`: Approved, Accepted, Ready to merge or Ready for merge.
+  - `escalated`: Escalated, Blocked, On hold or Needs input.
+  - `done`: Done, Complete, Completed, Closed, Shipped or Released.
+
+  A state with no matching column gets a new column name, with `on_board: false`. `setup_board` adds that column after the settings are merged. `unmapped_columns` names each board column that no state maps to.
 - `repos_on_board` lists the owner's repositories whose issues or pull requests are on the board. `other_owner_repos` lists those of other owners, which a settings file cannot govern, so they are left out. Pass `repos` to add repositories, as on a new board with no items. A board with no repository of the owner, and none passed, is refused.
-- The roles are `lestrade` (triage, from triage to backlog), `watson` (build, from backlog to development and from development to review) and `holmes` (review, from review to done or back to development).
+- The roles and their transitions:
+  - `lestrade`, of kind triage, moves from triage to backlog or escalated.
+  - `watson`, of kind build, moves from ready to development, from development to review or triage, and from approved to review. It also moves from ready, development, review or approved to escalated. Its `lane` is `ready` and `development`, so approved items stay out of its pick, although it moves them back to review.
+  - `holmes`, of kind review, moves from review to approved, development or escalated.
+
+  The proposal gives no role a move to `done`. A merge or a person moves an item there.
 - On an organization, the identities default to two Apps: `build-app` for lestrade and watson, and `review-app` for holmes, because GitHub refuses a review by the pull request's author. Pass `build_app_id` and `review_app_id`, which `init` prints when it creates each App. An App id not given stays `null` and is listed in `inputs_needed`, and no file is offered until every one is filled. Pass `identities: tokens` for two token identities instead. A user-owned board always uses token identities, and asking for Apps there is refused.
 - The claim fields are `Claimed by` and `Claimed at`, stale after 240 minutes, and the Flare map is empty.
 - `lanes` gives each role's lane, as `list_items` and `next_items` use it.
