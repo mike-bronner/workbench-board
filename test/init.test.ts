@@ -300,7 +300,7 @@ describe("init creates an App through the manifest flow", () => {
 				contents: "read",
 				issues: "write",
 				organization_projects: "write",
-				pull_requests: "read",
+				pull_requests: "write",
 			},
 			default_events: [],
 		});

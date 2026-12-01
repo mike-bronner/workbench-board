@@ -1227,6 +1227,7 @@ describe("the claims chore", () => {
 			current?: (number: number) => Claim | undefined;
 			gone?: number[];
 			onResolve?: () => void;
+			clear?: Reply;
 		} = {},
 	) {
 		const lane = (variables: Record<string, unknown>): Reply => ({
@@ -1336,7 +1337,7 @@ describe("the claims chore", () => {
 						},
 					};
 				},
-				ClearFieldValue: {
+				ClearFieldValue: options.clear ?? {
 					status: 200,
 					body: {
 						data: {
@@ -1403,10 +1404,10 @@ describe("the claims chore", () => {
 		);
 	});
 
-	it("clears nothing once the settle window since the second read has passed", async () => {
+	it("clears nothing once half the settle window since the second read has passed", async () => {
 		let clock = 0;
 		vi.spyOn(performance, "now").mockImplementation(() => {
-			clock += 4_000;
+			clock += 6_000;
 			return clock;
 		});
 		const { operations } = claiming([
@@ -1416,15 +1417,15 @@ describe("the claims chore", () => {
 		expect(await runAction()).toBe(0);
 		expect(operations("ClearFieldValue")).toEqual([]);
 		expect(printed()).toContain(
-			"claims: acme#4: left acme/api#1, because the 3-second settle window since it was read again passed before the clear, so a run may have claimed it in that time\n",
+			"claims: acme#4: left acme/api#1, because half the 10-second settle window since it was read again passed before the clear, so a run may have claimed it in that time\n",
 		);
 		expect(printed()).toContain("claims: cleared 0 stale claims\n");
 	});
 
-	it("stops between the two claim fields when the settle window passes", async () => {
-		const times = [0, 1_000, 3_500];
+	it("stops between the two claim fields when half the settle window passes", async () => {
+		const times = [0, 1_000, 2_000, 6_000];
 		vi.spyOn(performance, "now").mockImplementation(
-			() => times.shift() ?? 9_000,
+			() => times.shift() ?? 20_000,
 		);
 		const { operations } = claiming([
 			{ number: 1, by: "watson:aaa", at: ago(61) },
@@ -1435,7 +1436,41 @@ describe("the claims chore", () => {
 			["ClearFieldValue", { project: "PVT_4", item: "PVTI_1", field: "F_by" }],
 		]);
 		expect(printed()).toContain(
-			'cleared the claim field "Claimed by" on acme/api#1, and left the rest, because the 3-second settle window since it was read again passed\n',
+			'cleared the claim field "Claimed by" on acme/api#1, and left the rest, because half the 10-second settle window since it was read again passed\n',
+		);
+	});
+
+	it("warns that a clear which failed may still have applied after a takeover, and fails the run", async () => {
+		const { operations } = claiming(
+			[{ number: 1, by: "watson:aaa", at: ago(61) }],
+			{ clear: { status: 502, body: { message: "Bad Gateway" } } },
+		);
+
+		expect(await runAction()).not.toBe(0);
+		expect(operations("ClearFieldValue")).toEqual([
+			["ClearFieldValue", { project: "PVT_4", item: "PVTI_1", field: "F_by" }],
+		]);
+		expect(printed()).toContain(
+			"claims: acme#4: acme/api#1: POST /graphql failed with 502: Bad Gateway. GitHub may still have applied the clear, after a run took the claim over, so check the claim on acme/api#1.\n",
+		);
+		expect(printed()).toContain("claims: cleared 0 stale claims\n");
+	});
+
+	it("reports a clear that GitHub answered after the settle window, because a run that took the item over in that time may have lost its claim", async () => {
+		const times = [0, 1_000, 10_500];
+		vi.spyOn(performance, "now").mockImplementation(
+			() => times.shift() ?? 20_000,
+		);
+		const { operations } = claiming([
+			{ number: 1, by: "watson:aaa", at: ago(61) },
+		]);
+
+		expect(await runAction()).not.toBe(0);
+		expect(operations("ClearFieldValue")).toEqual([
+			["ClearFieldValue", { project: "PVT_4", item: "PVTI_1", field: "F_by" }],
+		]);
+		expect(printed()).toContain(
+			'claims: acme#4: cleared the claim field "Claimed by" on acme/api#1, but GitHub answered after the 10-second settle window since it was read again, so the clear may have removed the claim of a run that took it over in that time, and the rest was left. Check the claim on acme/api#1.\n',
 		);
 	});
 

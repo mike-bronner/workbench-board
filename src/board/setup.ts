@@ -9,6 +9,7 @@ import {
 	boardLabel,
 	priorityFieldOf,
 	same,
+	stateOf,
 } from "./model.js";
 
 export interface RequiredField {
@@ -64,6 +65,16 @@ const boardQuery = `query SetupBoard($owner: String!, $number: Int!) {
 	}
 }`;
 
+const workflowsQuery = `query BoardWorkflows($owner: String!, $number: Int!) {
+	repositoryOwner(login: $owner) {
+		... on ProjectV2Owner {
+			projectV2(number: $number) {
+				workflows(first: 100) { totalCount nodes { name enabled } }
+			}
+		}
+	}
+}`;
+
 const typesQuery = `query OrganizationIssueTypes($owner: String!) {
 	organization(login: $owner) {
 		id
@@ -112,6 +123,23 @@ const boardAnswer = z.object({
 								dataType: z.string(),
 								options: z.array(option).optional(),
 							}),
+						),
+					}),
+				})
+				.nullish(),
+		})
+		.nullable(),
+});
+
+const workflowsAnswer = z.object({
+	repositoryOwner: z
+		.object({
+			projectV2: z
+				.object({
+					workflows: z.object({
+						totalCount: z.int(),
+						nodes: z.array(
+							z.object({ name: z.string(), enabled: z.boolean() }),
 						),
 					}),
 				})
@@ -294,6 +322,51 @@ export async function inspectBoard(
 
 export function needsSetup(setup: BoardSetup): boolean {
 	return setup.missingColumns.length > 0 || setup.missingFields.length > 0;
+}
+
+const workflowsSettingNoStatus = [
+	"Auto-add to project",
+	"Auto-add sub-issues to project",
+	"Auto-archive items",
+	"Auto-close issue",
+];
+
+export async function statusWorkflows(
+	github: GitHubApi,
+	board: Board,
+): Promise<string[]> {
+	const answer = parsed(
+		workflowsAnswer,
+		await github.graphql(workflowsQuery, {
+			owner: board.owner,
+			number: board.number,
+		}),
+		"board workflows",
+	);
+	const workflows = answer.repositoryOwner?.projectV2?.workflows;
+	if (workflows === undefined) {
+		throw new BoardError(
+			`GitHub finds no project ${boardLabel(board)} that ${github.identity} can read`,
+		);
+	}
+	if (workflows.totalCount > workflows.nodes.length) {
+		throw new BoardError(
+			`the board ${boardLabel(board)} has more workflows than one answer lists`,
+		);
+	}
+	return workflows.nodes
+		.filter(
+			(workflow) =>
+				workflow.enabled &&
+				!workflowsSettingNoStatus.some((name) => same(name, workflow.name)),
+		)
+		.map((workflow) => workflow.name);
+}
+
+export function unmappedColumns(setup: BoardSetup): string[] {
+	return setup.statusOptions
+		.map((option) => option.name)
+		.filter((name) => stateOf(setup.board, name) === null);
 }
 
 export async function readIssueTypes(github: GitHubApi, owner: string) {

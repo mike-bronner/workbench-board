@@ -192,7 +192,27 @@ interface BoardState {
 	projectId: string;
 	fields: Field[];
 	types: { id: string; name: string; isEnabled: boolean }[];
+	workflows?: { name: string; enabled: boolean }[];
 }
+
+const newProjectWorkflows = [
+	{ name: "Item added to project", enabled: true },
+	{ name: "Item reopened", enabled: true },
+	{ name: "Item closed", enabled: true },
+	{ name: "Pull request merged", enabled: true },
+	{ name: "Auto-close issue", enabled: true },
+	{ name: "Auto-archive items", enabled: true },
+	{ name: "Auto-add to project", enabled: false },
+	{ name: "Pull request linked to issue", enabled: false },
+	{ name: "Code changes requested", enabled: false },
+	{ name: "Code review approved", enabled: false },
+];
+const newProjectStatusWorkflows = [
+	"Item added to project",
+	"Item reopened",
+	"Item closed",
+	"Pull request merged",
+];
 
 const existingOptions: Option[] = [
 	{ id: "opt-inbox", name: "Inbox", color: "BLUE", description: "New work" },
@@ -261,6 +281,24 @@ function boardRoutes(state: BoardState): Record<string, Route> {
 				},
 			},
 		}),
+		BoardWorkflows: () => {
+			const workflows = state.workflows ?? newProjectWorkflows;
+			return {
+				status: 200,
+				body: {
+					data: {
+						repositoryOwner: {
+							projectV2: {
+								workflows: {
+									totalCount: workflows.length,
+									nodes: workflows,
+								},
+							},
+						},
+					},
+				},
+			};
+		},
 		OrganizationIssueTypes: () => ({
 			status: 200,
 			body: {
@@ -448,6 +486,12 @@ describe("check_setup", () => {
 						],
 					},
 					conflicts: [],
+					workflows: {
+						status_setting: newProjectStatusWorkflows,
+						unmapped_columns: ["Icebox"],
+						warning:
+							"GitHub does not say which Status column a built-in workflow sets. The workflows in status_setting set an item's Status by themselves, and no state maps the columns \"Icebox\". An item a workflow puts in a column no state maps has no state, so every move of it is refused. In the project's Workflows settings, set each of these workflows to a column a state maps, or turn it off. setup_board changes no workflow.",
+					},
 					issue_type: { name: "PBI", state: "missing" },
 					labels: "none required: no tool reads or writes a label",
 					roles: [
@@ -562,6 +606,142 @@ describe("check_setup", () => {
 		});
 		expect(mutations(calls)).toEqual([]);
 	});
+
+	it("warns about enabled status-setting workflows on a new project whose Todo column no state maps, without counting it as setup", async () => {
+		const state = completeBoard();
+		const status = state.fields.find((entry) => entry.name === "Status");
+		status?.options?.push({
+			id: "opt-todo",
+			name: "Todo",
+			color: "GRAY",
+			description: "",
+		});
+		const { calls } = acmeSetup(state);
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.needs_setup).toBe(false);
+		expect(board.workflows).toEqual({
+			status_setting: newProjectStatusWorkflows,
+			unmapped_columns: ["Todo"],
+			warning: expect.stringContaining(
+				'no state maps the columns "Todo". An item a workflow puts in a column no state maps has no state, so every move of it is refused.',
+			),
+		});
+		expect(
+			calls.find((entry) => entry.operation === "BoardWorkflows"),
+		).toMatchObject({
+			auth: adminToken,
+			variables: { owner: "acme", number: 4 },
+		});
+		expect(mutations(calls)).toEqual([]);
+	});
+
+	it("names enabled status-setting workflows without a warning when every Status column maps to a state", async () => {
+		const state = completeBoard();
+		state.workflows = [
+			...newProjectWorkflows,
+			{ name: "Pull request linked to issue", enabled: true },
+			{ name: "A workflow GitHub adds later", enabled: true },
+		];
+		acmeSetup(state);
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.workflows).toEqual({
+			status_setting: [
+				...newProjectStatusWorkflows,
+				"Pull request linked to issue",
+				"A workflow GitHub adds later",
+			],
+			unmapped_columns: [],
+		});
+	});
+
+	it("gives no warning when only the four workflows that set no Status are enabled, even with an unmapped column", async () => {
+		const state = partialBoard();
+		state.workflows = [
+			{ name: "Item added to project", enabled: false },
+			{ name: "Auto-add to project", enabled: true },
+			{ name: "Auto-add sub-issues to project", enabled: true },
+			{ name: "Auto-archive items", enabled: true },
+			{ name: "auto-close issue", enabled: true },
+		];
+		acmeSetup(state);
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.workflows).toEqual({
+			status_setting: [],
+			unmapped_columns: ["Icebox"],
+		});
+	});
+
+	it("warns about the workflows when the board's columns cannot be read", async () => {
+		acmeSetup(completeBoard(), {
+			SetupBoard: { status: 502, body: { message: "Bad Gateway" } },
+		});
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.needs_setup).toBeNull();
+		expect(board.workflows).toEqual({
+			status_setting: newProjectStatusWorkflows,
+			unmapped_columns: null,
+			warning: expect.stringContaining(
+				"by themselves, and the board's Status columns could not be read.",
+			),
+		});
+	});
+
+	it.each([
+		[
+			"a failed read",
+			{ status: 502, body: { message: "Bad Gateway" } },
+			"POST /graphql failed with 502: Bad Gateway",
+		],
+		[
+			"more workflows than one answer lists",
+			{
+				status: 200,
+				body: {
+					data: {
+						repositoryOwner: {
+							projectV2: {
+								workflows: {
+									totalCount: 101,
+									nodes: [{ name: "Item closed", enabled: true }],
+								},
+							},
+						},
+					},
+				},
+			},
+			"the board acme#4 has more workflows than one answer lists",
+		],
+		[
+			"no project",
+			{ status: 200, body: { data: { repositoryOwner: { projectV2: null } } } },
+			"GitHub finds no project acme#4 that the setup login can read",
+		],
+	])(
+		"reports the workflows as unknown after %s, and the rest of the board",
+		async (_case, reply: Reply, error) => {
+			acmeSetup(completeBoard(), { BoardWorkflows: reply });
+
+			const board = (await call("check_setup", { owner: "acme" })).json()
+				.boards[0];
+
+			expect(board).toMatchObject({
+				needs_setup: false,
+				workflows: { status_setting: null, error },
+			});
+		},
+	);
 
 	it("reports a complete board as needing no setup", async () => {
 		acmeSetup(completeBoard());

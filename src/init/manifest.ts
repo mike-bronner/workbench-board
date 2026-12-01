@@ -5,12 +5,10 @@ const shared = {
 	contents: "read",
 	issues: "write",
 	organization_projects: "write",
+	pull_requests: "write",
 } as const;
 
-export const appPermissions = {
-	build: { ...shared, pull_requests: "read" },
-	review: { ...shared, pull_requests: "write" },
-} as const;
+export const appPermissions = { build: shared, review: shared } as const;
 
 export function appManifest(
 	kind: AppKind,

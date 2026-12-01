@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { clearClaim, settleMs } from "../board/claims.js";
+import { claimSpanMs, clearClaim, settleMs } from "../board/claims.js";
 import {
 	clearable,
 	clearFieldValue,
@@ -15,6 +15,7 @@ import { applyIssuePriority, applyIssueType } from "../board/issues.js";
 import {
 	type FieldDefinition,
 	fieldCatalog,
+	itemKindOf,
 	parsed,
 	type ResolvedItem,
 	resolveItem,
@@ -241,9 +242,10 @@ async function claimItem(
 		new BoardError(`${input.role} lost the claim on ${input.item}: ${reason}`);
 	await setFieldValue(github, resolved, at, { text: claimedAt });
 	await setFieldValue(github, resolved, by, { text: nonce });
-	if (performance.now() - started > settleMs) {
+	const spanMs = Math.round(performance.now() - started);
+	if (spanMs > claimSpanMs) {
 		throw lost(
-			`writing the claim took longer than the ${settleMs / 1000}-second settle window, so it cannot be confirmed. Its claim ${nonce} may stay on the item above another run's claim, so do not release it. It goes stale after ${staleAfterMinutes} minutes.`,
+			`writing the claim took longer than ${claimSpanMs / 1000} seconds, the longest claim that the ${settleMs / 1000}-second settle wait covers, so it cannot be confirmed. Its claim ${nonce} may stay on the item above another run's claim, so do not release it. It goes stale after ${staleAfterMinutes} minutes.`,
 		);
 	}
 	await new Promise((resolve) => setTimeout(resolve, settleMs));
@@ -268,6 +270,7 @@ async function claimItem(
 		role: input.role,
 		claim: nonce,
 		claimed_at: claimedAt,
+		span_ms: spanMs,
 		...(current === null ? {} : { took_over: current }),
 		message: `${
 			current === null
@@ -425,11 +428,32 @@ async function reviewPullRequest(
 	context: ToolContext,
 	input: z.output<typeof reviewInput>,
 ) {
-	const { github, resolved } = await target(context, input);
-	const { repo, kind } = resolved.item;
+	const key = parseItemKey(input.item);
+	const board = await context.registry.boardFor(key.repo);
+	if (board === null) {
+		throw new BoardError(`${key.repo} is on no configured board`);
+	}
+	const entry = Object.hasOwn(board.settings.roles, input.role)
+		? board.settings.roles[input.role]
+		: undefined;
+	if (entry?.kind !== "review") {
+		throw new BoardError(
+			`${input.role} is not a review role, so it may not approve or request changes on a pull request`,
+		);
+	}
+	const github = await context.client.forRole(
+		board.settings,
+		input.role,
+		board.owner,
+	);
+	const kind = await itemKindOf(github, key);
+	if (kind === null) {
+		throw new BoardError(
+			`${key.repo} has no issue or pull request #${key.number}`,
+		);
+	}
 	const number =
-		input.pull_request ??
-		(kind === "pull_request" ? resolved.item.number : undefined);
+		input.pull_request ?? (kind === "pull_request" ? key.number : undefined);
 	if (number === undefined) {
 		throw new BoardError(
 			`${input.item} is an issue, so name the pull_request to review`,
@@ -440,7 +464,7 @@ async function reviewPullRequest(
 		await submitReview(
 			github,
 			input.role,
-			repo,
+			key.repo,
 			number,
 			reviewEvents[input.decision],
 			input.body,
@@ -450,7 +474,7 @@ async function reviewPullRequest(
 	return {
 		reviewed: true,
 		item: input.item,
-		pull_request: itemKey(repo, number),
+		pull_request: itemKey(key.repo, number),
 		decision: input.decision,
 		review_id: review.id,
 		state: review.state,
@@ -580,7 +604,7 @@ export function registerWriteTools(server: McpServer, context: ToolContext) {
 		"claim_item",
 		{
 			description:
-				"Claim an item for a role, so that one run works it. Writes the claim time and a unique claim value, waits for them to settle, and reads them back, so two runs that claim at once leave at most one claimant and a loser is told it lost and who holds it. A fresh claim is refused, naming its holder; a claim older than the stale-claim timeout is taken over, and the answer says so in took_over. Keep the returned claim and pass it to release_item.",
+				"Claim an item for a role, so that one run works it. Writes the claim time and a unique claim value, waits for them to settle, and reads them back, so two runs that claim at once leave at most one claimant and a loser is told it lost and who holds it. A fresh claim is refused, naming its holder; a claim older than the stale-claim timeout is taken over, and the answer says so in took_over. Keep the returned claim and pass it to release_item. span_ms is the time from the first read to the answer of the claim write.",
 			inputSchema: claimInput,
 			annotations: { ...write, destructiveHint: false, idempotentHint: false },
 		},
@@ -620,7 +644,7 @@ export function registerWriteTools(server: McpServer, context: ToolContext) {
 		"submit_review",
 		{
 			description:
-				"Approve or request changes on a pull request as the role's identity, with a body that ends with the role's footer and hidden marker. Name the pull request as the item, or name the item's issue and pass pull_request. A review by the pull request's own author is refused before anything is written.",
+				"Approve or request changes on a pull request as the role's identity, with a body that ends with the role's footer and hidden marker. Name the pull request as the item, or name the item's issue and pass pull_request. Neither needs to be on the board, but the repository must be one that a board serves, and that board's settings choose the identity. Only a role of kind review may review, and any other role is refused before anything is read or written. A review by the pull request's own author is refused before anything is written.",
 			inputSchema: reviewInput,
 			annotations: { ...write, destructiveHint: false, idempotentHint: false },
 		},

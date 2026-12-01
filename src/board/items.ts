@@ -185,6 +185,12 @@ const blockersQuery = `query Blockers($id: ID!) {
 	}
 }`;
 
+const kindQuery = `query ItemKind($owner: String!, $name: String!, $number: Int!) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) { __typename }
+	}
+}`;
+
 const maxPages = 50;
 
 const contentKinds = { Issue: "issue", PullRequest: "pull_request" } as const;
@@ -536,6 +542,28 @@ export async function listLaneItems(
 		claimedBy: claimText(node.claimedBy, byField, board),
 		claimedAt: claimText(node.claimedAt, atField, board),
 	}));
+}
+
+export async function itemKindOf(
+	github: GitHubApi,
+	key: ItemKey,
+): Promise<BoardItem["kind"] | null> {
+	let answer: unknown;
+	try {
+		answer = await github.graphql(kindQuery, {
+			owner: key.owner,
+			name: key.name,
+			number: key.number,
+		});
+	} catch (error) {
+		if (error instanceof GitHubError && error.status === 404) return null;
+		throw error;
+	}
+	const typename = parsed(resolveAnswer, answer, "item").repository
+		?.issueOrPullRequest?.__typename;
+	return typename === "Issue" || typename === "PullRequest"
+		? contentKinds[typename]
+		: null;
 }
 
 export async function resolveItem(

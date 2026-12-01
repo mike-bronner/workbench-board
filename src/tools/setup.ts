@@ -11,7 +11,9 @@ import {
 	inspectBoard,
 	needsSetup,
 	readIssueTypes,
+	statusWorkflows,
 	UnconfirmedChange,
+	unmappedColumns,
 } from "../board/setup.js";
 import type { GitHubApi, GitHubClient } from "../github/client.js";
 import { CredentialError } from "../github/credentials.js";
@@ -146,6 +148,26 @@ async function roleReport(client: GitHubClient, board: Board, role: string) {
 	}
 }
 
+const workflowWarning = (unmapped: string[] | null) =>
+	`GitHub does not say which Status column a built-in workflow sets. The workflows in status_setting set an item's Status by themselves, ${unmapped === null ? "and the board's Status columns could not be read" : `and no state maps the columns ${unmapped.map((name) => `"${name}"`).join(", ")}`}. An item a workflow puts in a column no state maps has no state, so every move of it is refused. In the project's Workflows settings, set each of these workflows to a column a state maps, or turn it off. setup_board changes no workflow.`;
+
+function workflowReport(
+	workflows: { value: string[] } | { error: string },
+	unmapped: string[] | null,
+) {
+	if ("error" in workflows) {
+		return { status_setting: null, error: workflows.error };
+	}
+	const names = workflows.value;
+	return {
+		status_setting: names,
+		unmapped_columns: unmapped,
+		...(names.length > 0 && (unmapped === null || unmapped.length > 0)
+			? { warning: workflowWarning(unmapped) }
+			: {}),
+	};
+}
+
 function missing(setup: BoardSetup) {
 	return {
 		status_field: setup.statusFieldMissing,
@@ -159,11 +181,14 @@ async function checkBoard(
 	github: GitHubApi,
 	board: Board,
 ) {
-	const [setup, issueType, roles] = await Promise.all([
-		inspectBoard(github, board).then(
+	const settled = <T>(pending: Promise<T>) =>
+		pending.then(
 			(value) => ({ value }),
 			(error: unknown) => ({ error: safeMessage(error) }),
-		),
+		);
+	const [setup, workflows, issueType, roles] = await Promise.all([
+		settled(inspectBoard(github, board)),
+		settled(statusWorkflows(github, board)),
 		issueTypeReport(github, board),
 		Promise.all(
 			Object.keys(board.settings.roles).map((role) =>
@@ -177,6 +202,7 @@ async function checkBoard(
 			...boardRef(board),
 			needs_setup: null,
 			error: setup.error,
+			workflows: workflowReport(workflows, null),
 			...common,
 		};
 	}
@@ -185,6 +211,7 @@ async function checkBoard(
 		needs_setup: needsSetup(setup.value) || issueType.state === "missing",
 		missing: missing(setup.value),
 		conflicts: setup.value.conflicts,
+		workflows: workflowReport(workflows, unmappedColumns(setup.value)),
 		...common,
 	};
 }
@@ -392,7 +419,7 @@ export function registerSetupTools(server: McpServer, context: ToolContext) {
 		"check_setup",
 		{
 			description:
-				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the priority field, which the fields map names and is Priority by default, fields with the right name but the wrong type, and the default issue type on an organization. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. Acts as your gh login, so it does not run in CI.",
+				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the priority field, which the fields map names and is Priority by default, fields with the right name but the wrong type, and the default issue type on an organization. Reports the board's enabled built-in workflows that set Status, and warns when the board has Status columns no state maps, because GitHub does not say which column a workflow sets. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. Acts as your gh login, so it does not run in CI.",
 			inputSchema: checkInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
@@ -402,7 +429,7 @@ export function registerSetupTools(server: McpServer, context: ToolContext) {
 		"setup_board",
 		{
 			description:
-				"Add what an owner's boards are missing: Status columns, keeping every existing option, the claim fields as text, the priority field the fields map names, Priority by default, as a number, and the default issue type on an organization. Never renames, retypes or deletes anything, and refuses without a change when a field has the right name but the wrong type. A second run changes nothing and says so. Acts as your gh login, so it does not run in CI.",
+				"Add what an owner's boards are missing: Status columns, keeping every existing option, the claim fields as text, the priority field the fields map names, Priority by default, as a number, and the default issue type on an organization. Never renames, retypes or deletes anything, and refuses without a change when a field has the right name but the wrong type. A second run changes nothing and says so. Changes no workflow. Acts as your gh login, so it does not run in CI.",
 			inputSchema: setupInput,
 			annotations: {
 				readOnlyHint: false,

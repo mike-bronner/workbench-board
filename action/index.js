@@ -13726,23 +13726,29 @@ function clearFieldValue(github, resolved, field) {
 		field: field.id
 	});
 }
-// src/board/claims.ts
-const settleMs = 3e3;
-async function clearClaim(github, board, resolved, catalog, until = Number.POSITIVE_INFINITY) {
+const settleMs = 1e4;
+async function clearClaim(github, board, resolved, catalog, { sendBy = Number.POSITIVE_INFINITY, answerBy = Number.POSITIVE_INFINITY } = {}) {
 	const { byField, atField } = board.settings.claims;
 	const cleared = [];
 	for (const field of [byField, atField]) {
 		if (textValue(resolved, field) === null) continue;
-		if (performance.now() > until) return {
+		if (performance.now() > sendBy) return {
 			cleared,
-			stopped: true
+			stopped: true,
+			late: false
 		};
 		await clearFieldValue(github, resolved, fieldNamed(catalog, field, "TEXT"));
 		cleared.push(field);
+		if (performance.now() > answerBy) return {
+			cleared,
+			stopped: true,
+			late: true
+		};
 	}
 	return {
 		cleared,
-		stopped: false
+		stopped: false,
+		late: false
 	};
 }
 async function clearIfStale(github, board, stale, catalog) {
@@ -13758,12 +13764,31 @@ async function clearIfStale(github, board, stale, catalog) {
 	const at = textValue(current.resolved, atField);
 	if (by !== stale.claimedBy || at !== stale.claimedAt) return left("whose claim changed after it was read");
 	if (claimIsFresh(board, at)) return left("whose claim is no longer stale");
-	const { cleared, stopped } = await clearClaim(github, board, current.resolved, catalog, started + settleMs);
-	const window = `the ${settleMs / 1e3}-second settle window since it was read again passed`;
+	let outcome;
+	try {
+		outcome = await clearClaim(github, board, current.resolved, catalog, {
+			sendBy: started + settleMs / 2,
+			answerBy: started + settleMs
+		});
+	} catch (error) {
+		return {
+			cleared: false,
+			late: true,
+			line: `${stale.item.key}: ${reason(error)}. GitHub may still have applied the clear, after a run took the claim over, so check the claim on ${stale.item.key}.`
+		};
+	}
+	const { cleared, stopped, late } = outcome;
+	const fields = `"${cleared.join("\", \"")}"`;
+	if (late) return {
+		cleared: true,
+		late: true,
+		line: `cleared the claim field ${fields} on ${stale.item.key}, but GitHub answered after the ${settleMs / 1e3}-second settle window since it was read again, so the clear may have removed the claim of a run that took it over in that time, and the rest was left. Check the claim on ${stale.item.key}.`
+	};
+	const window = `half the ${settleMs / 1e3}-second settle window since it was read again passed`;
 	if (stopped && cleared.length === 0) return left(`because ${window} before the clear, so a run may have claimed it in that time`);
 	return {
 		cleared: true,
-		line: stopped ? `cleared the claim field "${cleared.join("\", \"")}" on ${stale.item.key}, and left the rest, because ${window}` : `cleared the stale claim on ${stale.item.key}, claimed at ${at}`
+		line: stopped ? `cleared the claim field ${fields} on ${stale.item.key}, and left the rest, because ${window}` : `cleared the stale claim on ${stale.item.key}, claimed at ${at}`
 	};
 }
 const claimsChore = async (run) => {
@@ -13786,6 +13811,7 @@ const claimsChore = async (run) => {
 				try {
 					const outcome = await clearIfStale(github, board, entry, catalog);
 					if (outcome.cleared) cleared++;
+					if (outcome.late) ok = false;
 					run.log(`${label}: ${outcome.line}`);
 				} catch (error) {
 					ok = false;
@@ -13817,10 +13843,7 @@ issueIn(object({
 	id: string(),
 	state: string(),
 	stateReason: string().nullable(),
-	timelineItems: object({ nodes: array(object({
-		__typename: string(),
-		canonical: object({ id: string().optional() }).nullish()
-	})) })
+	duplicateOf: object({ id: string() }).nullable()
 }));
 // src/github/authorship.ts
 const roleName = /^[a-z][a-z0-9-]{0,63}$/;

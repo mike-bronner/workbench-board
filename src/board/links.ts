@@ -28,12 +28,7 @@ const duplicateQuery = `query DuplicateState($owner: String!, $name: String!, $n
 			id
 			state
 			stateReason
-			timelineItems(last: 100, itemTypes: [MARKED_AS_DUPLICATE_EVENT, UNMARKED_AS_DUPLICATE_EVENT]) {
-				nodes {
-					__typename
-					... on MarkedAsDuplicateEvent { canonical { ... on Issue { id } } }
-				}
-			}
+			duplicateOf { id }
 		}
 	}
 }`;
@@ -77,14 +72,7 @@ const duplicateAnswer = issueIn(
 		id: z.string(),
 		state: z.string(),
 		stateReason: z.string().nullable(),
-		timelineItems: z.object({
-			nodes: z.array(
-				z.object({
-					__typename: z.string(),
-					canonical: z.object({ id: z.string().optional() }).nullish(),
-				}),
-			),
-		}),
+		duplicateOf: z.object({ id: z.string() }).nullable(),
 	}),
 );
 
@@ -158,15 +146,11 @@ export async function duplicateStateOf(
 		"duplicate state",
 	);
 	if (issue === null) return null;
-	const latest = issue.timelineItems.nodes.at(-1);
 	const closedAsDuplicate =
 		same(issue.state, "CLOSED") && same(issue.stateReason ?? "", "DUPLICATE");
 	return {
 		id: issue.id,
-		duplicateOf:
-			closedAsDuplicate && latest?.__typename === "MarkedAsDuplicateEvent"
-				? (latest.canonical?.id ?? null)
-				: null,
+		duplicateOf: closedAsDuplicate ? (issue.duplicateOf?.id ?? null) : null,
 	};
 }
 

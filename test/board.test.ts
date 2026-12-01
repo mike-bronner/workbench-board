@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { claimSpanMs, settleMs } from "../src/board/claims.js";
 import { priorityBucket } from "../src/board/issues.js";
 import { noBoardLoaded } from "../src/board/registry.js";
 import { CredentialError } from "../src/github/credentials.js";
@@ -321,6 +322,21 @@ const statusValue = (name: string) => ({
 	optionId: `opt-${name}`,
 	field: { name: "Status" },
 });
+
+function kindOf(content: unknown): Reply {
+	return {
+		status: 200,
+		body: {
+			data: {
+				repository: {
+					issueOrPullRequest: {
+						__typename: (content as { __typename: string }).__typename,
+					},
+				},
+			},
+		},
+	};
+}
 
 function resolved(content: unknown, projects: unknown[], totalCount?: number) {
 	return {
@@ -2238,6 +2254,7 @@ describe("write tools", () => {
 				role: "watson",
 				claim: expect.stringMatching(/^watson:[0-9a-f-]{36}$/),
 				claimed_at: "2026-12-01T12:00:00.000Z",
+				span_ms: 0,
 				message: `Pass the claim ${answer.claim} to release_item to release it.`,
 			});
 			const graphql = calls.filter((entry) => entry.operation !== undefined);
@@ -2264,7 +2281,7 @@ describe("write tools", () => {
 				field: "F_by",
 				value: { text: answer.claim },
 			});
-			expect((graphql[5]?.time ?? 0) - (graphql[4]?.time ?? 0)).toBe(3_000);
+			expect((graphql[5]?.time ?? 0) - (graphql[4]?.time ?? 0)).toBe(10_000);
 			expect(values["Claimed at"]).toBe(answer.claimed_at);
 			expect(values["Claimed by"]).toBe(answer.claim);
 			expectNoSecret(result.text);
@@ -2402,7 +2419,49 @@ describe("write tools", () => {
 			expect(writes()).toEqual([]);
 		});
 
-		it("reports a claim lost when writing it outlasts the settle window, so only one run claims", async () => {
+		it("waits at least as long as the longest claim it accepts, so of claims within that limit at most one reads back its own value", () => {
+			expect(claimSpanMs).toBe(10_000);
+			expect(settleMs).toBeGreaterThanOrEqual(claimSpanMs);
+		});
+
+		it("keeps a lone claim whose writes each take 4 seconds, as slow GitHub writes do, because its span stays under the 10-second limit", async () => {
+			const delay = (ms: number) =>
+				new Promise((resolve) => setTimeout(resolve, ms));
+			const { values } = board({ Status: "In progress" }, writeCatalog(), () =>
+				delay(4_000).then(() => undefined),
+			);
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			expect(result.json()).toMatchObject({ claimed: true, span_ms: 8_000 });
+			expect(values["Claimed by"]).toBe(result.json().claim);
+		});
+
+		it("leaves one claimant when two slow claims race within the span limit, because each one's wait outlasts the other's writes", async () => {
+			const delay = (ms: number) =>
+				new Promise((resolve) => setTimeout(resolve, ms));
+			const { values } = board({ Status: "In progress" }, writeCatalog(), () =>
+				delay(4_000).then(() => undefined),
+			);
+			await connect();
+
+			const first = call("claim_item", { item: "acme/api#7", role: "watson" });
+			await vi.advanceTimersByTimeAsync(1_000);
+			const second = call("claim_item", {
+				item: "acme/api#7",
+				role: "holmes",
+			});
+			const results = await settled(Promise.all([first, second]));
+
+			const winners = results.filter((result) => !result.isError);
+			expect(winners).toHaveLength(1);
+			expect(values["Claimed by"]).toBe(winners[0]?.json().claim);
+			expect(results.filter((result) => result.isError)).toHaveLength(1);
+		});
+
+		it("reports a claim lost when writing it outlasts the 10-second span limit, because the settle wait covers no longer claim, so only one run claims", async () => {
 			const delay = (ms: number) =>
 				new Promise((resolve) => setTimeout(resolve, ms));
 			const { writes } = board(
@@ -2410,7 +2469,7 @@ describe("write tools", () => {
 				writeCatalog(),
 				async (variables) => {
 					const { text } = variables.value as { text?: string };
-					if (text?.startsWith("holmes:")) await delay(3_500);
+					if (text?.startsWith("holmes:")) await delay(10_500);
 					return undefined;
 				},
 			);
@@ -2434,7 +2493,7 @@ describe("write tools", () => {
 			expect(watson?.json()).toMatchObject({ claimed: true });
 			expect(holmes?.isError).toBe(true);
 			expect(holmes?.text).toMatch(
-				/^holmes lost the claim on acme\/api#7: writing the claim took longer than the 3-second settle window, so it cannot be confirmed\. Its claim holmes:[0-9a-f-]{36} may stay on the item above another run's claim, so do not release it\. It goes stale after 240 minutes\.$/,
+				/^holmes lost the claim on acme\/api#7: writing the claim took longer than 10 seconds, the longest claim that the 10-second settle wait covers, so it cannot be confirmed\. Its claim holmes:[0-9a-f-]{36} may stay on the item above another run's claim, so do not release it\. It goes stale after 240 minutes\.$/,
 			);
 		});
 
@@ -3104,6 +3163,7 @@ describe("comment, review and field tools", () => {
 				ResolveItem: resolved(options.content ?? issue("acme/api", 7), [
 					options.projectItem ?? acmeProjectItem([statusValue("In progress")]),
 				]),
+				ItemKind: kindOf(options.content ?? issue("acme/api", 7)),
 				FieldCatalog: fullCatalog,
 				SetFieldValue: written(
 					"updateProjectV2ItemFieldValue",
@@ -3391,17 +3451,173 @@ describe("comment, review and field tools", () => {
 			expect(restCalls("POST")).toEqual([]);
 		});
 
+		it.each([
+			["the pull request as the item", "acme/api#9", undefined],
+			["an issue that is not on the board, with pull_request", "acme/api#7", 9],
+		])(
+			"reviews a pull request that is not on the board, named by %s",
+			async (_case, item, pullRequest) => {
+				const { restCalls, operations } = work({
+					content: issue("acme/api", item === "acme/api#9" ? 9 : 7, {
+						kind: item === "acme/api#9" ? "PullRequest" : "Issue",
+					}),
+					graphql: {
+						ResolveItem: resolved(issue("acme/api", 9), []),
+					},
+					rest: {
+						"GET /repos/acme/api/pulls/9": pull("jdoe"),
+						"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
+					},
+				});
+
+				const result = await call("submit_review", {
+					item,
+					role: "holmes",
+					decision: "approve",
+					body: "All criteria met.",
+					pull_request: pullRequest,
+				});
+
+				expect(result.json()).toMatchObject({
+					reviewed: true,
+					item,
+					pull_request: "acme/api#9",
+					state: "APPROVED",
+				});
+				expect(operations("ItemKind")).toEqual([
+					[
+						"ItemKind",
+						{
+							owner: "acme",
+							name: "api",
+							number: item === "acme/api#9" ? 9 : 7,
+						},
+					],
+				]);
+				expect(restCalls("POST").map((entry) => entry.auth)).toEqual([
+					reviewToken,
+				]);
+			},
+		);
+
+		it("refuses a self-review of a pull request that is not on the board before writing", async () => {
+			const { restCalls } = work({
+				content: issue("acme/api", 9, { kind: "PullRequest" }),
+				graphql: { ResolveItem: resolved(issue("acme/api", 9), []) },
+				rest: {
+					"GET /repos/acme/api/pulls/9": pull("jdoe-review"),
+					"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
+				},
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#9",
+				role: "holmes",
+				decision: "approve",
+				body: "Self-approved.",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toMatch(
+				/^holmes: jdoe-review wrote acme\/api#9, and GitHub lets no author approve/,
+			);
+			expect(restCalls("POST")).toEqual([]);
+		});
+
+		it("refuses a pull request in a repository no board serves before it reads the item", async () => {
+			const { calls } = work();
+
+			const result = await call("submit_review", {
+				item: "initech/api#9",
+				role: "holmes",
+				decision: "approve",
+				body: "Fine.",
+			});
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "initech/api is on no configured board",
+			});
+			expect(
+				calls.filter(
+					(entry) =>
+						entry.operation === "ItemKind" ||
+						entry.path.startsWith("/repos/initech/api"),
+				),
+			).toEqual([]);
+		});
+
+		it("refuses an item that does not exist before reading the pull request", async () => {
+			const { restCalls } = work({
+				graphql: {
+					ItemKind: {
+						status: 200,
+						body: { data: { repository: { issueOrPullRequest: null } } },
+					},
+				},
+				rest: { "GET /repos/acme/api/pulls/9": pull("jdoe") },
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "holmes",
+				decision: "approve",
+				body: "Fine.",
+				pull_request: 9,
+			});
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "acme/api has no issue or pull request #7",
+			});
+			expect(restCalls("GET").map((entry) => entry.path)).not.toContain(
+				"/repos/acme/api/pulls/9",
+			);
+			expect(restCalls("POST")).toEqual([]);
+		});
+
+		it.each(["watson", "lestrade", "nobody"])(
+			"refuses %s, which is no review role, before any read, so a build bot never approves a pull request a person wrote",
+			async (role) => {
+				const { calls } = work({
+					rest: {
+						"GET /repos/acme/api/pulls/9": pull("mikebronner"),
+						"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
+					},
+				});
+
+				const result = await call("submit_review", {
+					item: "acme/api#9",
+					role,
+					decision: "approve",
+					body: "Looks fine.",
+				});
+
+				expect(result).toMatchObject({
+					isError: true,
+					text: `${role} is not a review role, so it may not approve or request changes on a pull request`,
+				});
+				expect(
+					calls.filter(
+						(entry) =>
+							entry.operation === "ItemKind" ||
+							entry.path.startsWith("/repos/acme/api/pulls"),
+					),
+				).toEqual([]);
+			},
+		);
+
 		it("refuses a review by the pull request's author before writing", async () => {
 			const { restCalls } = work({
 				rest: {
-					"GET /repos/acme/api/pulls/9": pull("JDoe"),
+					"GET /repos/acme/api/pulls/9": pull("JDoe-Review"),
 					"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
 				},
 			});
 
 			const result = await call("submit_review", {
 				item: "acme/api#7",
-				role: "watson",
+				role: "holmes",
 				decision: "approve",
 				body: "Self-approved.",
 				pull_request: 9,
@@ -3409,7 +3625,7 @@ describe("comment, review and field tools", () => {
 
 			expect(result.isError).toBe(true);
 			expect(result.text).toMatch(
-				/^watson: jdoe wrote acme\/api#9, and GitHub lets no author approve/,
+				/^holmes: jdoe-review wrote acme\/api#9, and GitHub lets no author approve/,
 			);
 			expect(restCalls("GET").map((entry) => entry.path)).toContain(
 				"/repos/acme/api/pulls/9",
@@ -5232,7 +5448,7 @@ describe("comment, review and field tools", () => {
 			number: number,
 			state: string,
 			stateReason: string | null,
-			events: { __typename: string; canonical?: unknown }[] = [],
+			duplicateOf: string | null = null,
 		): Reply => ({
 			status: 200,
 			body: {
@@ -5242,29 +5458,25 @@ describe("comment, review and field tools", () => {
 							id: `I_${number}`,
 							state,
 							stateReason,
-							timelineItems: { nodes: events },
+							duplicateOf: duplicateOf === null ? null : { id: duplicateOf },
 						},
 					},
 				},
 			},
 		});
-		const marked = (id: string) => ({
-			__typename: "MarkedAsDuplicateEvent",
-			canonical: { id },
-		});
-		const unmarked = { __typename: "UnmarkedAsDuplicateEvent" };
 		const notFound: Reply = {
 			status: 200,
 			body: { errors: [{ type: "NOT_FOUND", message: "Could not resolve." }] },
 		};
 		const states: Record<number, Reply> = {
 			2: issueState(2, "OPEN", null),
-			3: issueState(3, "CLOSED", "DUPLICATE", [marked("I_1")]),
+			3: issueState(3, "CLOSED", "DUPLICATE", "I_1"),
 			4: notFound,
 			5: issueState(5, "OPEN", null),
-			6: issueState(6, "CLOSED", "DUPLICATE", [marked("I_99")]),
-			7: issueState(7, "CLOSED", "DUPLICATE", [marked("I_1"), unmarked]),
-			8: issueState(8, "CLOSED", "COMPLETED", [marked("I_1")]),
+			6: issueState(6, "CLOSED", "DUPLICATE", "I_99"),
+			7: issueState(7, "CLOSED", "DUPLICATE"),
+			8: issueState(8, "CLOSED", "COMPLETED", "I_1"),
+			9: issueState(9, "OPEN", null, "I_1"),
 		};
 		const canonicalRoute: Route = (entry) =>
 			entry.variables?.number === 1
@@ -5293,13 +5505,13 @@ describe("comment, review and field tools", () => {
 			const result = await call("close_as_duplicate", {
 				item: "acme/api#1",
 				role: "lestrade",
-				duplicates: [2, 3, 2, 1, 4, 5, 6, 7, 8],
+				duplicates: [2, 3, 2, 1, 4, 5, 6, 7, 8, 9],
 			});
 
 			expect(result.json()).toEqual({
 				ok: false,
 				item: "acme/api#1",
-				closed_as_duplicate: [2, 6, 7, 8],
+				closed_as_duplicate: [2, 6, 7, 8, 9],
 				skipped_existing: [3],
 				failed: [
 					{ number: 1, reason: "an issue cannot be a duplicate of itself" },
@@ -5309,14 +5521,68 @@ describe("comment, review and field tools", () => {
 			});
 			expect(operations("IssueId", "CloseAsDuplicate")).toEqual([
 				["IssueId", { owner: "acme", name: "api", number: 1 }],
-				...[2, 5, 6, 7, 8].map((number) => [
+				...[2, 5, 6, 7, 8, 9].map((number) => [
 					"CloseAsDuplicate",
 					{ issue: `I_${number}`, canonical: "I_1" },
 				]),
 			]);
 			expect(
 				operations("DuplicateState").map(([, variables]) => variables?.number),
-			).toEqual([2, 3, 4, 5, 6, 7, 8]);
+			).toEqual([2, 3, 4, 5, 6, 7, 8, 9]);
+		});
+
+		it("reports a rerun in skipped_existing, read from the duplicateOf that GitHub's closeIssue sets", async () => {
+			let closed = false;
+			const { calls } = work({
+				graphql: {
+					IssueId: canonicalRoute,
+					DuplicateState: (entry) => {
+						const query = String((entry.body as { query?: string }).query);
+						if (
+							!/issue\(number: \$number\) \{[^}]*duplicateOf \{ id \}/.test(
+								query,
+							)
+						) {
+							return {
+								status: 200,
+								body: { errors: [{ message: "duplicateOf not selected" }] },
+							};
+						}
+						return closed
+							? issueState(6, "CLOSED", "DUPLICATE", "I_1")
+							: issueState(6, "OPEN", null);
+					},
+					CloseAsDuplicate: () => {
+						closed = true;
+						return written("closeIssue", "issue");
+					},
+				},
+			});
+			const close = () =>
+				call("close_as_duplicate", {
+					item: "acme/api#1",
+					role: "lestrade",
+					duplicates: [6],
+				});
+
+			const first = await close();
+			const rerun = await close();
+
+			expect(first.json()).toMatchObject({
+				ok: true,
+				closed_as_duplicate: [6],
+				skipped_existing: [],
+			});
+			expect(rerun.json()).toEqual({
+				ok: true,
+				item: "acme/api#1",
+				closed_as_duplicate: [],
+				skipped_existing: [6],
+				failed: [],
+			});
+			expect(
+				calls.filter((entry) => entry.operation === "CloseAsDuplicate"),
+			).toHaveLength(1);
 		});
 
 		it("is ok and closes nothing when every duplicate is already linked", async () => {
@@ -5447,10 +5713,6 @@ describe("comment, review and field tools", () => {
 			["add_comment", { body: "Hello." }],
 			["set_acceptance_criteria", { criteria: "- [ ] works" }],
 			["tick_acceptance_criteria", { criteria: ["works"] }],
-			[
-				"submit_review",
-				{ decision: "approve", body: "Fine.", pull_request: 9 },
-			],
 			["create_issue", { repo: "acme/api", title: "A title", body: "A body." }],
 			["add_blocked_by", { blocked_by: [3] }],
 			["close_as_duplicate", { duplicates: [3] }],
@@ -5481,6 +5743,31 @@ describe("comment, review and field tools", () => {
 				).toEqual([]);
 			},
 		);
+
+		it("submit_review says the review role's identity is not available, never which variable", async () => {
+			const { restCalls } = work({
+				env: {
+					CI: "true",
+					GITHUB_TOKEN: settingsToken,
+					BUILD_TOKEN: buildToken,
+				},
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "holmes",
+				decision: "approve",
+				body: "Fine.",
+				pull_request: 9,
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"the identity of the holmes role is not available",
+			);
+			expect(result.text).not.toContain("REVIEW_TOKEN");
+			expect(restCalls("POST")).toEqual([]);
+		});
 
 		const appIdentity = `build-token:
     mode: app
