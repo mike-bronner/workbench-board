@@ -6,6 +6,7 @@ import { registerCriteriaTools } from "./tools/criteria.js";
 import { registerIssueTools } from "./tools/issues.js";
 import { registerPickTools } from "./tools/pick.js";
 import { registerReadTools } from "./tools/read.js";
+import { registerSettingsTools } from "./tools/settings.js";
 import { registerSetupTools } from "./tools/setup.js";
 import { registerWriteTools } from "./tools/write.js";
 
@@ -26,5 +27,6 @@ export function createServer(): McpServer {
 	registerIssueTools(server, context);
 	registerPickTools(server, context);
 	registerSetupTools(server, context);
+	registerSettingsTools(server, context);
 	return server;
 }

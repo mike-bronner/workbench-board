@@ -30,7 +30,7 @@ const labels = "none required: no tool reads or writes a label";
 const userTypes = (board: Board) =>
 	`${board.owner} is a user account, and only an organization has issue types`;
 
-const loginInput = login
+export const loginInput = login
 	.optional()
 	.describe("The gh login to act as. By default, gh's active login.");
 
@@ -40,8 +40,12 @@ const setupInput = z.object({
 	login: loginInput,
 });
 
-function setupApi(client: GitHubClient, name?: string): GitHubApi {
-	if (isCI()) throw new BoardError(ciRefusal);
+export function setupApi(
+	client: GitHubClient,
+	name?: string,
+	refusal = ciRefusal,
+): GitHubApi {
+	if (isCI()) throw new BoardError(refusal);
 	return client.forToken(setupIdentity, {
 		mode: "token",
 		env: "GITHUB_TOKEN",

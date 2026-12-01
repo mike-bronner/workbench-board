@@ -24,6 +24,8 @@ const tools = [
 	"list_items",
 	"move_item",
 	"next_items",
+	"open_settings_pr",
+	"propose_settings",
 	"release_item",
 	"set_acceptance_criteria",
 	"setup_board",
