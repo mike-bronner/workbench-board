@@ -2,9 +2,11 @@ import { execFile } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { priorityBucket } from "../src/board/issues.js";
 import { noBoardLoaded } from "../src/board/registry.js";
+import { CredentialError } from "../src/github/credentials.js";
 import { createServer } from "../src/server.js";
-import { answer } from "../src/tools/respond.js";
+import { answer, safeMessage } from "../src/tools/respond.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
@@ -19,6 +21,7 @@ interface Call {
 	auth: string | undefined;
 	operation: string | undefined;
 	variables: Record<string, unknown> | undefined;
+	body: unknown;
 	time: number;
 }
 
@@ -92,6 +95,7 @@ function fake(
 				?.replace(/^Bearer /, ""),
 			operation: /^(?:query|mutation) (\w+)/.exec(body?.query ?? "")?.[1],
 			variables: body?.variables,
+			body,
 			time: Date.now(),
 		};
 		calls.push(call);
@@ -173,6 +177,18 @@ const globexBoard = `
       development: Doing
       review: Code review
       done: Shipped`;
+
+const soloBoard = `
+  - owner: solo
+    ownerType: user
+    project: 3
+    repos: [solo/app]
+    statuses:
+      triage: Inbox
+      backlog: Backlog
+      development: In progress
+      review: In review
+      done: Done`;
 
 const settingsFile = (...boards: string[]) =>
 	`boards:${boards.join("")}\n${roles}`;
@@ -302,6 +318,12 @@ function resolved(content: unknown, projects: unknown[], totalCount?: number) {
 const acmeProjectItem = (values: unknown[]) => ({
 	id: "PVTI_7",
 	project: { id: "PVT_acme4", number: 4, owner: { login: "acme" } },
+	fieldValues: { nodes: values },
+});
+
+const soloProjectItem = (values: unknown[]) => ({
+	id: "PVTI_solo7",
+	project: { id: "PVT_solo3", number: 3, owner: { login: "solo" } },
 	fieldValues: { nodes: values },
 });
 
@@ -758,6 +780,45 @@ describe("get_item", () => {
 		},
 	];
 
+	const issueTypesReply: Reply = {
+		status: 200,
+		body: {
+			data: {
+				repository: {
+					issueTypes: {
+						nodes: [
+							{ id: "IT_pbi", name: "PBI" },
+							{ id: "IT_bug", name: "Bug" },
+						],
+					},
+				},
+			},
+		},
+	};
+	const issueFieldsReply: Reply = {
+		status: 200,
+		body: {
+			data: {
+				repository: {
+					issueFields: {
+						nodes: [
+							{
+								__typename: "IssueFieldSingleSelect",
+								id: "IF_priority",
+								name: "Priority",
+								options: [
+									{ id: "IFO_high", name: "High" },
+									{ id: "IFO_low", name: "Low" },
+								],
+							},
+							{ __typename: "IssueFieldDate" },
+						],
+					},
+				},
+			},
+		},
+	};
+
 	function routes(blockers?: Reply | Route) {
 		return {
 			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
@@ -766,6 +827,8 @@ describe("get_item", () => {
 					acmeProjectItem(values),
 				]),
 				FieldCatalog: catalog,
+				IssueTypes: issueTypesReply,
+				IssueFields: issueFieldsReply,
 				...(blockers === undefined ? {} : { Blockers: blockers }),
 			},
 		};
@@ -842,6 +905,20 @@ describe("get_item", () => {
 					],
 				},
 			],
+			issue_types: [
+				{ id: "IT_pbi", name: "PBI" },
+				{ id: "IT_bug", name: "Bug" },
+			],
+			issue_fields: [
+				{
+					id: "IF_priority",
+					name: "Priority",
+					options: [
+						{ id: "IFO_high", name: "High" },
+						{ id: "IFO_low", name: "Low" },
+					],
+				},
+			],
 		});
 		expect(
 			calls
@@ -850,8 +927,64 @@ describe("get_item", () => {
 		).toEqual([
 			["ResolveItem", { owner: "acme", name: "api", number: 7 }],
 			["FieldCatalog", { project: "PVT_acme4" }],
+			["IssueTypes", { owner: "acme", name: "api" }],
+			["IssueFields", { owner: "acme", name: "api" }],
 		]);
 		expectNoSecret(result.text);
+	});
+
+	it("returns no issue catalogs on a user-owned repository, without asking", async () => {
+		const { calls } = fake({
+			rest: { [settingsRoute("solo")]: contents(settingsFile(soloBoard)) },
+			graphql: {
+				ResolveItem: resolved(issue("solo/app", 7), [soloProjectItem([])]),
+				FieldCatalog: catalog,
+				IssueTypes: issueTypesReply,
+				IssueFields: issueFieldsReply,
+			},
+		});
+
+		const result = await call("get_item", {
+			item: "solo/app#7",
+			role: "watson",
+		});
+
+		expect(result.json()).toMatchObject({
+			found: true,
+			issue_types: null,
+			issue_fields: null,
+		});
+		expect(result.json()).not.toHaveProperty("issue_types_error");
+		expect(
+			calls.filter((entry) => entry.operation?.startsWith("Issue")),
+		).toEqual([]);
+	});
+
+	it("reports an issue catalog GitHub cannot list as null with its error", async () => {
+		fake({
+			...routes(),
+			graphql: {
+				...routes().graphql,
+				IssueFields: {
+					status: 200,
+					body: { errors: [{ message: "Field 'issueFields' doesn't exist" }] },
+				},
+			},
+		});
+
+		const result = await call("get_item", {
+			item: "acme/api#7",
+			role: "watson",
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.json()).toMatchObject({
+			issue_types: [{ name: "PBI" }, { name: "Bug" }],
+			issue_fields: null,
+			issue_fields_error:
+				"GraphQL request failed: Field 'issueFields' doesn't exist",
+		});
+		expect(result.json()).not.toHaveProperty("issue_types_error");
 	});
 
 	const blockedBy = (
@@ -1668,6 +1801,21 @@ describe("describe_board", () => {
 });
 
 describe("tool errors", () => {
+	it("say only that a credential is not available, with or without a role", () => {
+		const error = new CredentialError(
+			"build-token",
+			"the environment variable PROBED_VARIABLE is not set",
+		);
+
+		expect(safeMessage(error)).toBe(
+			"the credentials of build-token are not available",
+		);
+		expect(safeMessage(error.forRole("watson"))).toBe(
+			"the identity of the watson role is not available",
+		);
+		expect(error.forRole("watson").message).toContain("PROBED_VARIABLE");
+	});
+
 	it("hide the message of an error the server does not know", async () => {
 		const result = await answer(async () => {
 			throw new Error(`boom ${buildToken}`);
@@ -2495,5 +2643,1129 @@ describe("write tools", () => {
 			);
 			expect(writes()).toEqual([]);
 		});
+	});
+});
+
+describe("comment, review and field tools", () => {
+	const loginRoute: Route = (entry) =>
+		entry.auth === buildToken
+			? { status: 200, body: { login: "jdoe" } }
+			: entry.auth === reviewToken
+				? { status: 200, body: { login: "jdoe-review" } }
+				: { status: 401, body: { message: "Bad credentials" } };
+
+	const fieldNodes = [
+		{
+			id: "F_status",
+			name: "Status",
+			dataType: "SINGLE_SELECT",
+			options: [
+				{ id: "opt-Backlog", name: "Backlog" },
+				{ id: "opt-In progress", name: "In progress" },
+			],
+		},
+		{ id: "F_by", name: "Claimed by", dataType: "TEXT" },
+		{ id: "F_at", name: "Claimed at", dataType: "TEXT" },
+		{ id: "F_priority", name: "Priority", dataType: "NUMBER" },
+		{ id: "F_notes", name: "Notes", dataType: "TEXT" },
+		{ id: "F_due", name: "Due", dataType: "DATE" },
+		{
+			id: "F_size",
+			name: "Size",
+			dataType: "SINGLE_SELECT",
+			options: [
+				{ id: "opt-S", name: "S" },
+				{ id: "opt-M", name: "M" },
+			],
+		},
+		{
+			id: "F_sprint",
+			name: "Sprint",
+			dataType: "ITERATION",
+			configuration: {
+				iterations: [
+					{
+						id: "it1",
+						title: "Sprint 1",
+						startDate: "2026-11-30",
+						duration: 14,
+					},
+				],
+			},
+		},
+		{ id: "F_title", name: "Title", dataType: "TITLE" },
+	];
+	const fullCatalog: Reply = {
+		status: 200,
+		body: {
+			data: {
+				node: {
+					fields: { totalCount: fieldNodes.length, nodes: fieldNodes },
+				},
+			},
+		},
+	};
+
+	const written = (key: string, shape: string): Reply => ({
+		status: 200,
+		body: { data: { [key]: { [shape]: { id: "written" } } } },
+	});
+	const currentType = (type: { id: string; name: string } | null): Reply => ({
+		status: 200,
+		body: { data: { node: { issueType: type } } },
+	});
+	const issueTypesReply: Reply = {
+		status: 200,
+		body: {
+			data: {
+				repository: {
+					issueTypes: {
+						nodes: [
+							{ id: "IT_pbi", name: "PBI" },
+							{ id: "IT_bug", name: "Bug" },
+						],
+					},
+				},
+			},
+		},
+	};
+	const issueFieldsReply: Reply = {
+		status: 200,
+		body: {
+			data: {
+				repository: {
+					issueFields: {
+						nodes: [
+							{
+								__typename: "IssueFieldSingleSelect",
+								id: "IF_priority",
+								name: "Priority",
+								options: ["Urgent", "High", "Medium", "Low"].map((name) => ({
+									id: `IFO_${name}`,
+									name,
+								})),
+							},
+						],
+					},
+				},
+			},
+		},
+	};
+
+	function work(
+		options: {
+			env?: Record<string, string>;
+			settings?: string;
+			owner?: string;
+			content?: unknown;
+			projectItem?: unknown;
+			commands?: Record<string, string>;
+			rest?: Record<string, Reply | Route>;
+			graphql?: Record<string, Reply | Route>;
+		} = {},
+	) {
+		const owner = options.owner ?? "acme";
+		const { calls } = fake({
+			env: options.env,
+			commands: options.commands,
+			rest: {
+				[settingsRoute(owner)]: contents(
+					options.settings ?? settingsFile(acmeBoard),
+				),
+				"GET /user": loginRoute,
+				...options.rest,
+			},
+			graphql: {
+				ResolveItem: resolved(options.content ?? issue("acme/api", 7), [
+					options.projectItem ?? acmeProjectItem([statusValue("In progress")]),
+				]),
+				FieldCatalog: fullCatalog,
+				SetFieldValue: written(
+					"updateProjectV2ItemFieldValue",
+					"projectV2Item",
+				),
+				ClearFieldValue: written(
+					"clearProjectV2ItemFieldValue",
+					"projectV2Item",
+				),
+				IssueTypes: issueTypesReply,
+				IssueFields: issueFieldsReply,
+				IssueType: currentType({ id: "IT_bug", name: "Bug" }),
+				SetIssueType: written("updateIssueIssueType", "issue"),
+				SetIssueFieldValue: written("updateIssueFieldValue", "issue"),
+				...options.graphql,
+			},
+		});
+		const operations = (...names: string[]) =>
+			calls
+				.filter((entry) => names.includes(entry.operation ?? ""))
+				.map(
+					(
+						entry,
+					): [string | undefined, Record<string, unknown> | undefined] => [
+						entry.operation,
+						entry.variables,
+					],
+				);
+		const restCalls = (method: string) =>
+			calls.filter(
+				(entry) => entry.operation === undefined && entry.method === method,
+			);
+		return { calls, operations, restCalls };
+	}
+
+	const footer = (role: string) =>
+		`\n\n<sub>Written by the ${role} role through workbench-board.</sub>\n<!-- workbench-board:role=${role} -->`;
+
+	describe("add_comment", () => {
+		const commentReply = (number: number): Reply => ({
+			status: 201,
+			body: {
+				id: 501,
+				html_url: `https://github.com/acme/api/issues/${number}#issuecomment-501`,
+			},
+		});
+
+		it("posts a marked comment on the item's issue as the role's identity", async () => {
+			const { restCalls } = work({
+				rest: { "POST /repos/acme/api/issues/7/comments": commentReply(7) },
+			});
+
+			const result = await call("add_comment", {
+				item: "acme/api#7",
+				role: "watson",
+				body: "Ready for review.",
+			});
+
+			expect(result.json()).toEqual({
+				commented: true,
+				item: "acme/api#7",
+				on: "acme/api#7",
+				comment_id: 501,
+				url: "https://github.com/acme/api/issues/7#issuecomment-501",
+			});
+			expect(restCalls("POST")).toEqual([
+				expect.objectContaining({
+					path: "/repos/acme/api/issues/7/comments",
+					auth: buildToken,
+					body: { body: `Ready for review.${footer("watson")}` },
+				}),
+			]);
+			expectNoSecret(result.text);
+		});
+
+		it("posts on a named pull request's conversation in the item's repo", async () => {
+			const { restCalls } = work({
+				rest: {
+					"GET /repos/acme/api/pulls/9": {
+						status: 200,
+						body: { user: { login: "someone" } },
+					},
+					"POST /repos/acme/api/issues/9/comments": commentReply(9),
+				},
+			});
+
+			const result = await call("add_comment", {
+				item: "acme/api#7",
+				role: "holmes",
+				body: "See the review.",
+				pull_request: 9,
+			});
+
+			expect(result.json()).toMatchObject({ on: "acme/api#9" });
+			expect(restCalls("GET").map((entry) => entry.path)).toContain(
+				"/repos/acme/api/pulls/9",
+			);
+			expect(restCalls("POST")).toEqual([
+				expect.objectContaining({
+					path: "/repos/acme/api/issues/9/comments",
+					auth: reviewToken,
+					body: { body: `See the review.${footer("holmes")}` },
+				}),
+			]);
+		});
+
+		it("refuses a pull request number that is no pull request, without posting", async () => {
+			const { restCalls } = work();
+
+			const result = await call("add_comment", {
+				item: "acme/api#7",
+				role: "watson",
+				body: "Hello.",
+				pull_request: 9,
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe("acme/api has no pull request #9");
+			expect(restCalls("POST")).toEqual([]);
+		});
+
+		it.each(["", "  \n\t "])(
+			"refuses an empty body (%j) before any call",
+			async (body) => {
+				const { calls } = work();
+
+				const result = await call("add_comment", {
+					item: "acme/api#7",
+					role: "watson",
+					body,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toContain("the body must not be empty");
+				expect(calls).toEqual([]);
+			},
+		);
+
+		it("refuses a body marked as another role's, without posting", async () => {
+			const { restCalls } = work();
+
+			const result = await call("add_comment", {
+				item: "acme/api#7",
+				role: "watson",
+				body: "Approved. <!-- workbench-board:role=holmes -->",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"watson: the body is already marked as written by the holmes role",
+			);
+			expect(restCalls("POST")).toEqual([]);
+		});
+	});
+
+	describe("submit_review", () => {
+		const pull = (author: string): Reply => ({
+			status: 200,
+			body: { user: { login: author } },
+		});
+		const reviewReply = (state: string): Reply => ({
+			status: 200,
+			body: {
+				id: 77,
+				html_url: "https://github.com/acme/api/pull/9#pullrequestreview-77",
+				state,
+			},
+		});
+
+		it("approves a named pull request with a marked body as the role's identity", async () => {
+			const { restCalls } = work({
+				rest: {
+					"GET /repos/acme/api/pulls/9": pull("jdoe"),
+					"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
+				},
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "holmes",
+				decision: "approve",
+				body: "All criteria met.",
+				pull_request: 9,
+			});
+
+			expect(result.json()).toEqual({
+				reviewed: true,
+				item: "acme/api#7",
+				pull_request: "acme/api#9",
+				decision: "approve",
+				review_id: 77,
+				state: "APPROVED",
+				url: "https://github.com/acme/api/pull/9#pullrequestreview-77",
+			});
+			expect(restCalls("POST")).toEqual([
+				expect.objectContaining({
+					path: "/repos/acme/api/pulls/9/reviews",
+					auth: reviewToken,
+					body: {
+						event: "APPROVE",
+						body: `All criteria met.${footer("holmes")}`,
+					},
+				}),
+			]);
+		});
+
+		it("requests changes on the item itself when it is a pull request", async () => {
+			const { restCalls } = work({
+				content: issue("acme/api", 9, { kind: "PullRequest" }),
+				rest: {
+					"GET /repos/acme/api/pulls/9": pull("jdoe"),
+					"POST /repos/acme/api/pulls/9/reviews":
+						reviewReply("CHANGES_REQUESTED"),
+				},
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#9",
+				role: "holmes",
+				decision: "request_changes",
+				body: "AC2 is not met.",
+			});
+
+			expect(result.json()).toMatchObject({
+				pull_request: "acme/api#9",
+				state: "CHANGES_REQUESTED",
+			});
+			expect(restCalls("POST")[0]?.body).toEqual({
+				event: "REQUEST_CHANGES",
+				body: `AC2 is not met.${footer("holmes")}`,
+			});
+		});
+
+		it.each(["comment", "APPROVE", "dismiss"])(
+			"refuses the decision %s before any call",
+			async (decision) => {
+				const { calls } = work();
+
+				const result = await call("submit_review", {
+					item: "acme/api#7",
+					role: "holmes",
+					decision,
+					body: "Fine.",
+					pull_request: 9,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toContain(
+					"the decision must be approve or request_changes",
+				);
+				expect(calls).toEqual([]);
+			},
+		);
+
+		it("refuses an empty body before any call", async () => {
+			const { calls } = work();
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "holmes",
+				decision: "approve",
+				body: " ",
+				pull_request: 9,
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toContain("the body must not be empty");
+			expect(calls).toEqual([]);
+		});
+
+		it("asks for the pull request when the item is an issue", async () => {
+			const { restCalls } = work();
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "holmes",
+				decision: "approve",
+				body: "Fine.",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"acme/api#7 is an issue, so name the pull_request to review",
+			);
+			expect(restCalls("POST")).toEqual([]);
+		});
+
+		it("refuses a review by the pull request's author before writing", async () => {
+			const { restCalls } = work({
+				rest: {
+					"GET /repos/acme/api/pulls/9": pull("JDoe"),
+					"POST /repos/acme/api/pulls/9/reviews": reviewReply("APPROVED"),
+				},
+			});
+
+			const result = await call("submit_review", {
+				item: "acme/api#7",
+				role: "watson",
+				decision: "approve",
+				body: "Self-approved.",
+				pull_request: 9,
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toMatch(
+				/^watson: jdoe wrote acme\/api#9, and GitHub lets no author approve/,
+			);
+			expect(restCalls("GET").map((entry) => entry.path)).toContain(
+				"/repos/acme/api/pulls/9",
+			);
+			expect(restCalls("POST")).toEqual([]);
+		});
+	});
+
+	describe("update_fields", () => {
+		const boardWrites = ["SetFieldValue", "ClearFieldValue"];
+		const target = { project: "PVT_acme4", item: "PVTI_7" };
+
+		it("sets each writable field type by field and option name in any case", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: {
+					notes: "Looks good",
+					PRIORITY: "8",
+					due: "2026-12-24",
+					size: "m",
+					SPRINT: "sprint 1",
+				},
+			});
+
+			expect(result.json()).toMatchObject({
+				item: "acme/api#7",
+				applied: [
+					{ field: "Notes", type: "TEXT", value: "Looks good" },
+					{ field: "Priority", type: "NUMBER", value: 8 },
+					{ field: "Due", type: "DATE", value: "2026-12-24" },
+					{ field: "Size", type: "SINGLE_SELECT", value: "M" },
+					{ field: "Sprint", type: "ITERATION", value: "Sprint 1" },
+				],
+				errors: [],
+			});
+			expect(operations(...boardWrites)).toEqual([
+				[
+					"SetFieldValue",
+					{ ...target, field: "F_notes", value: { text: "Looks good" } },
+				],
+				[
+					"SetFieldValue",
+					{ ...target, field: "F_priority", value: { number: 8 } },
+				],
+				[
+					"SetFieldValue",
+					{ ...target, field: "F_due", value: { date: "2026-12-24" } },
+				],
+				[
+					"SetFieldValue",
+					{
+						...target,
+						field: "F_size",
+						value: { singleSelectOptionId: "opt-M" },
+					},
+				],
+				[
+					"SetFieldValue",
+					{ ...target, field: "F_sprint", value: { iterationId: "it1" } },
+				],
+			]);
+			expectNoSecret(result.text);
+		});
+
+		it("takes an option or iteration id from get_item, and a number for text", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Size: "opt-S", Sprint: "it1", Notes: 42 },
+			});
+
+			expect(result.json().applied).toEqual([
+				{ field: "Size", type: "SINGLE_SELECT", value: "S" },
+				{ field: "Sprint", type: "ITERATION", value: "Sprint 1" },
+				{ field: "Notes", type: "TEXT", value: "42" },
+			]);
+			expect(
+				operations("SetFieldValue").map(([, variables]) => variables?.value),
+			).toEqual([
+				{ singleSelectOptionId: "opt-S" },
+				{ iterationId: "it1" },
+				{ text: "42" },
+			]);
+		});
+
+		it("clears a value on request, and refuses to clear a field the API cannot set", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Notes: null, size: null, Title: null },
+			});
+
+			expect(result.json()).toMatchObject({
+				applied: [
+					{ field: "Notes", type: "TEXT", value: null },
+					{ field: "Size", type: "SINGLE_SELECT", value: null },
+				],
+				errors: [
+					{
+						field: "Title",
+						error: 'the field "Title" is TITLE, which the API cannot set',
+					},
+				],
+			});
+			expect(operations(...boardWrites)).toEqual([
+				["ClearFieldValue", { ...target, field: "F_notes" }],
+				["ClearFieldValue", { ...target, field: "F_size" }],
+			]);
+		});
+
+		it("reports each field's result on its own", async () => {
+			const { operations } = work({
+				graphql: {
+					SetFieldValue: ({ variables = {} }) =>
+						variables.field === "F_notes"
+							? {
+									status: 200,
+									body: { errors: [{ message: "Notes refused" }] },
+								}
+							: written("updateProjectV2ItemFieldValue", "projectV2Item"),
+				},
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: {
+					Priority: "high",
+					Due: "2026-02-30",
+					Size: "XL",
+					Missing: "x",
+					Title: "New",
+					Notes: "ok",
+					Sprint: "Sprint 1",
+					sprint: "Sprint 1",
+				},
+			});
+
+			expect(result.isError).toBe(false);
+			expect(result.json()).toMatchObject({
+				applied: [{ field: "Sprint", type: "ITERATION", value: "Sprint 1" }],
+				errors: [
+					{
+						field: "Priority",
+						error:
+							'the field "Priority" is NUMBER, and its value must be a number',
+					},
+					{
+						field: "Due",
+						error:
+							'the field "Due" is DATE, and its value must be a date as YYYY-MM-DD',
+					},
+					{
+						field: "Size",
+						error:
+							'the field "Size" has no option named "XL". Its options are S, M.',
+					},
+					{ field: "Missing", error: 'the board has no field named "Missing"' },
+					{
+						field: "Title",
+						error: 'the field "Title" is TITLE, which the API cannot set',
+					},
+					{ field: "Notes", error: "GraphQL request failed: Notes refused" },
+					{
+						field: "sprint",
+						error: 'the field "Sprint" is named more than once',
+					},
+				],
+				issue: {
+					priority: "skipped: the board Priority was not set to a number",
+				},
+			});
+			expect(
+				operations(...boardWrites).map(([, variables]) => variables?.field),
+			).toEqual(["F_notes", "F_sprint"]);
+			expect(operations("SetIssueFieldValue")).toEqual([]);
+		});
+
+		it.each(["0x10", "0b11", "1e3", "Infinity", "8."])(
+			"refuses the number %s that is not plain decimal, without writing",
+			async (value) => {
+				const { operations } = work();
+
+				const result = await call("update_fields", {
+					item: "acme/api#7",
+					role: "watson",
+					fields: { Priority: value },
+				});
+
+				expect(result.json()).toMatchObject({
+					applied: [],
+					errors: [
+						{
+							field: "Priority",
+							error:
+								'the field "Priority" is NUMBER, and its value must be a number',
+						},
+					],
+				});
+				expect(operations(...boardWrites)).toEqual([]);
+			},
+		);
+
+		it.each([
+			[" -2.5 ", -2.5],
+			["13", 13],
+		])("takes the plain decimal %j as %d", async (value, number) => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: value },
+			});
+
+			expect(result.json().applied).toEqual([
+				{ field: "Priority", type: "NUMBER", value: number },
+			]);
+			expect(operations("SetFieldValue")).toEqual([
+				[
+					"SetFieldValue",
+					{ ...target, field: "F_priority", value: { number } },
+				],
+			]);
+		});
+
+		it("refuses a second Type key and sets the first one only", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Type: "Bug", type: "PBI" },
+			});
+
+			expect(result.json()).toMatchObject({
+				errors: [
+					{ field: "type", error: 'the field "Type" is named more than once' },
+				],
+				issue: { type: "Bug" },
+			});
+			expect(operations("SetIssueType")).toEqual([
+				["SetIssueType", { issue: "I_acme/api_7", type: "IT_bug" }],
+			]);
+		});
+
+		it("refuses Status and the claim fields in any case, without writing", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: {
+					status: "Backlog",
+					"claimed BY": "watson:x",
+					"Claimed at": null,
+				},
+			});
+
+			expect(result.json()).toMatchObject({
+				applied: [],
+				errors: [
+					{
+						field: "status",
+						error:
+							'the field "Status" is set by move_item, which checks the role\'s transitions',
+					},
+					{
+						field: "claimed BY",
+						error:
+							'the field "Claimed by" holds the claim, which only claim_item and release_item write',
+					},
+					{
+						field: "Claimed at",
+						error:
+							'the field "Claimed at" holds the claim, which only claim_item and release_item write',
+					},
+				],
+			});
+			expect(operations(...boardWrites)).toEqual([]);
+		});
+
+		it("refuses an empty field list before any call", async () => {
+			const { calls } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: {},
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toContain("name at least one field");
+			expect(calls).toEqual([]);
+		});
+
+		it("sets the issue Priority by WSJF bucket and keeps an issue type already set", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: 8 },
+			});
+
+			expect(result.json()).toMatchObject({
+				applied: [{ field: "Priority", value: 8 }],
+				issue: {
+					priority: "High",
+					type: "kept: the issue already has the type Bug",
+				},
+			});
+			expect(
+				operations(
+					"IssueFields",
+					"SetIssueFieldValue",
+					"IssueType",
+					"SetIssueType",
+				),
+			).toEqual([
+				["IssueFields", { owner: "acme", name: "api" }],
+				[
+					"SetIssueFieldValue",
+					{ issue: "I_acme/api_7", field: "IF_priority", option: "IFO_High" },
+				],
+				["IssueType", { id: "I_acme/api_7" }],
+			]);
+		});
+
+		it("sets a named issue type in any case without reading the current one", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { type: "bug" },
+			});
+
+			expect(result.json()).toEqual({
+				item: "acme/api#7",
+				applied: [],
+				errors: [],
+				issue: { type: "Bug" },
+			});
+			expect(operations("IssueType", "SetIssueType")).toEqual([
+				["SetIssueType", { issue: "I_acme/api_7", type: "IT_bug" }],
+			]);
+		});
+
+		it("defaults the issue type to PBI only when the issue has none", async () => {
+			const { operations } = work({
+				graphql: { IssueType: currentType(null) },
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Notes: "x" },
+			});
+
+			expect(result.json().issue).toEqual({ type: "PBI" });
+			expect(operations("SetIssueType")).toEqual([
+				["SetIssueType", { issue: "I_acme/api_7", type: "IT_pbi" }],
+			]);
+		});
+
+		it("skips an issue type the owner does not have", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Type: "Epic" },
+			});
+
+			expect(result.json().issue).toEqual({
+				type: 'skipped: no issue type named "Epic"',
+			});
+			expect(operations("SetIssueType")).toEqual([]);
+		});
+
+		it("refuses a Type that is not a name, and writes no issue type", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Type: null },
+			});
+
+			expect(result.json()).toMatchObject({
+				errors: [
+					{ field: "Type", error: "the issue Type takes an issue type name" },
+				],
+				issue: { type: "skipped: the Type is not an issue type name" },
+			});
+			expect(operations("IssueType", "SetIssueType")).toEqual([]);
+		});
+
+		it("keeps the board writes when the issue writes fail, and reports both", async () => {
+			work({
+				graphql: {
+					SetIssueFieldValue: {
+						status: 200,
+						body: { errors: [{ message: "Issue fields are off" }] },
+					},
+					IssueType: currentType(null),
+					SetIssueType: { status: 502, body: { message: "Bad gateway" } },
+				},
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: 20 },
+			});
+
+			expect(result.isError).toBe(false);
+			expect(result.json()).toMatchObject({
+				applied: [{ field: "Priority", value: 20 }],
+				errors: [],
+				issue: {
+					priority: "skipped: GraphQL request failed: Issue fields are off",
+					type: "skipped: POST /graphql failed with 502: Bad gateway",
+				},
+			});
+		});
+
+		it.each([
+			[[], "skipped: acme/api has no issue Priority field"],
+			[
+				[
+					{
+						__typename: "IssueFieldSingleSelect",
+						id: "IF_priority",
+						name: "priority",
+						options: [{ id: "IFO_P0", name: "P0" }],
+					},
+				],
+				"skipped: the issue Priority field has no Urgent, High, Medium or Low option",
+			],
+		])(
+			"skips an issue Priority it cannot place (%#)",
+			async (nodes, outcome) => {
+				const { operations } = work({
+					graphql: {
+						IssueFields: {
+							status: 200,
+							body: { data: { repository: { issueFields: { nodes } } } },
+						},
+					},
+				});
+
+				const result = await call("update_fields", {
+					item: "acme/api#7",
+					role: "watson",
+					fields: { Priority: 8 },
+				});
+
+				expect(result.json().issue.priority).toBe(outcome);
+				expect(operations("SetIssueFieldValue")).toEqual([]);
+			},
+		);
+
+		it("skips the issue Priority when the board Priority is cleared", async () => {
+			const { operations } = work();
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: null },
+			});
+
+			expect(result.json().issue.priority).toBe(
+				"skipped: the board Priority was not set to a number",
+			);
+			expect(operations("IssueFields", "SetIssueFieldValue")).toEqual([]);
+		});
+
+		it("skips the issue writes on a user-owned repository, without asking", async () => {
+			const { calls } = work({
+				owner: "solo",
+				settings: settingsFile(soloBoard),
+				content: issue("solo/app", 7),
+				projectItem: soloProjectItem([]),
+			});
+
+			const result = await call("update_fields", {
+				item: "solo/app#7",
+				role: "watson",
+				fields: { Priority: 20, Type: "Bug" },
+			});
+
+			const skipped =
+				"skipped: solo/app is user-owned, and only an organization's repositories have issue types and issue fields";
+			expect(result.json()).toMatchObject({
+				applied: [{ field: "Priority", value: 20 }],
+				issue: { priority: skipped, type: skipped },
+			});
+			expect(
+				calls.filter((entry) => /Issue/.test(entry.operation ?? "")),
+			).toEqual([]);
+		});
+
+		it("skips the issue writes on a pull request", async () => {
+			const { calls } = work({
+				content: issue("acme/api", 9, { kind: "PullRequest" }),
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#9",
+				role: "watson",
+				fields: { Priority: 20 },
+			});
+
+			const skipped =
+				"skipped: acme/api#9 is a pull request, and only an issue has an issue type and issue fields";
+			expect(result.json().issue).toEqual({ priority: skipped, type: skipped });
+			expect(
+				calls.filter((entry) => /Issue/.test(entry.operation ?? "")),
+			).toEqual([]);
+		});
+	});
+
+	describe("credential errors", () => {
+		const unavailable = "the identity of the watson role is not available";
+
+		it.each([
+			["get_item", {}],
+			["claim_item", {}],
+			["update_fields", { fields: { Notes: "x" } }],
+			["add_comment", { body: "Hello." }],
+			[
+				"submit_review",
+				{ decision: "approve", body: "Fine.", pull_request: 9 },
+			],
+		])(
+			"%s says which role's identity is not available, never which variable",
+			async (tool, args) => {
+				work({
+					env: {
+						CI: "true",
+						GITHUB_TOKEN: settingsToken,
+						REVIEW_TOKEN: reviewToken,
+					},
+				});
+
+				const result = await call(tool, {
+					item: "acme/api#7",
+					role: "watson",
+					...args,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(unavailable);
+				expect(result.text).not.toContain("BUILD_TOKEN");
+			},
+		);
+
+		const appIdentity = `build-token:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: probe-service
+        account: probe-account
+      env: PROBE_KEY`;
+		const asApp = settingsFile(acmeBoard).replace(
+			"build-token:\n    mode: token\n    env: BUILD_TOKEN",
+			appIdentity,
+		);
+		const local = {
+			env: {},
+			commands: { "gh auth token --hostname github.com": ghActive },
+		};
+
+		it.each([
+			[
+				"a variable that holds no token",
+				{ env: { ...ciEnv, BUILD_TOKEN: "not a token" } },
+				["BUILD_TOKEN"],
+			],
+			[
+				"a gh login with no token",
+				{
+					...local,
+					settings: settingsFile(acmeBoard).replace(
+						"env: BUILD_TOKEN",
+						"env: BUILD_TOKEN\n    login: probe-login",
+					),
+				},
+				["probe-login", "gh "],
+			],
+			[
+				"a Keychain entry that cannot be read",
+				{ ...local, settings: asApp },
+				["probe-service", "probe-account", "Keychain"],
+			],
+			[
+				"a key variable that holds no key",
+				{ env: { ...ciEnv, PROBE_KEY: "not a key" }, settings: asApp },
+				["PROBE_KEY", "RSA"],
+			],
+		])("hides %s", async (_case, options, hidden) => {
+			work(options);
+
+			const result = await call("get_item", {
+				item: "acme/api#7",
+				role: "watson",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(unavailable);
+			for (const name of hidden) expect(result.text).not.toContain(name);
+		});
+
+		it("hides the settings reader's variable", async () => {
+			work({ env: { CI: "true", BUILD_TOKEN: buildToken } });
+
+			const result = await call("get_item", {
+				item: "acme/api#7",
+				role: "watson",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"the credentials of the settings reader are not available",
+			);
+			expect(result.text).not.toContain("GITHUB_TOKEN");
+		});
+	});
+});
+
+describe("priorityBucket", () => {
+	const options = (...names: string[]) =>
+		names.map((name) => ({ id: `IFO_${name}`, name }));
+	const all = options("Urgent", "High", "Medium", "Low");
+
+	it.each([
+		[100, "Urgent"],
+		[13, "Urgent"],
+		[12.99, "High"],
+		[6, "High"],
+		[5.99, "Medium"],
+		[3, "Medium"],
+		[2.99, "Low"],
+		[0, "Low"],
+		[-4, "Low"],
+	])("puts a WSJF of %d in %s", (wsjf, name) => {
+		expect(priorityBucket(all, wsjf)).toEqual({ id: `IFO_${name}`, name });
+	});
+
+	it("matches the option names in any case", () => {
+		expect(priorityBucket(options("high"), 8)).toEqual({
+			id: "IFO_high",
+			name: "high",
+		});
+	});
+
+	it.each([
+		[8, ["Urgent", "Medium", "Low"], "Urgent"],
+		[4, ["High", "Low"], "High"],
+		[20, ["Medium", "Low"], "Medium"],
+		[20, ["Low"], "Low"],
+		[1, ["Urgent"], "Urgent"],
+	])(
+		"takes the nearest bucket, the higher one first, for %d among %j",
+		(wsjf, names, name) => {
+			expect(priorityBucket(options(...names), wsjf)?.name).toBe(name);
+		},
+	);
+
+	it("finds no bucket among options with no bucket name", () => {
+		expect(priorityBucket([], 8)).toBeUndefined();
+		expect(priorityBucket(options("P0", "P1"), 8)).toBeUndefined();
 	});
 });

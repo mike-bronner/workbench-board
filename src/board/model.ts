@@ -48,7 +48,7 @@ export function boardLabel(board: Board): string {
 	return `${board.owner}#${board.number}`;
 }
 
-const same = (left: string, right: string) =>
+export const same = (left: string, right: string) =>
 	left.toLowerCase() === right.toLowerCase();
 
 export function servesRepo(board: Board, repository: string): boolean {

@@ -4,6 +4,7 @@ import { login, type Settings } from "../settings/schema.js";
 import {
 	type AppIdentity,
 	appJwt,
+	CredentialError,
 	privateKeyFor,
 	type TokenIdentity,
 	tokenFor,
@@ -60,6 +61,24 @@ export function remember<K, V>(
 		if (cache.get(key) === made) cache.delete(key);
 	});
 	return made;
+}
+
+function asRole(role: string) {
+	return (error: unknown): never => {
+		throw error instanceof CredentialError ? error.forRole(role) : error;
+	};
+}
+
+function actingAs(role: string, github: GitHubApi): GitHubApi {
+	const guard = asRole(role);
+	return {
+		identity: github.identity,
+		login: () => github.login().catch(guard),
+		graphql: <T>(query: string, variables?: Record<string, unknown>) =>
+			github.graphql<T>(query, variables).catch(guard),
+		rest: <T>(method: Method, path: string, body?: unknown) =>
+			github.rest<T>(method, path, body).catch(guard),
+	};
 }
 
 function own<T>(record: Record<string, T>, key: string): T | undefined {
@@ -252,68 +271,79 @@ export function createGitHubClient(): GitHubClient {
 		};
 	}
 
+	async function roleApi(
+		settings: Settings,
+		roleName: string,
+		owner: string,
+	): Promise<GitHubApi> {
+		if (!login.safeParse(owner).success) {
+			throw new GitHubError("the owner is not a GitHub login");
+		}
+		const role = own(settings.roles, roleName);
+		if (role === undefined) {
+			throw new GitHubError(
+				/^[a-z][a-z0-9-]{0,63}$/.test(roleName)
+					? `no role is named ${roleName}`
+					: "the role name is not valid",
+			);
+		}
+		const board = settings.boards.find(
+			(entry) => entry.owner.toLowerCase() === owner.toLowerCase(),
+		);
+		if (board === undefined) {
+			throw new GitHubError(`${owner} owns no board in the settings`);
+		}
+
+		const primary = own(settings.identities, role.identity);
+		if (primary === undefined) {
+			throw new GitHubError(
+				`${roleName}: no identity is named ${role.identity}`,
+			);
+		}
+		if (primary.mode === "token") {
+			return api(
+				role.identity,
+				tokenAuth(role.identity, primary),
+				tokenLogin(role.identity, primary),
+			);
+		}
+		if (board.ownerType === "organization") {
+			const id = await installationFor(role.identity, primary, board.owner);
+			if (id !== null) {
+				return api(
+					role.identity,
+					appAuth(role.identity, primary, board.owner, id),
+					appLogin(role.identity, primary),
+				);
+			}
+		}
+
+		const fallback =
+			role.fallback === undefined
+				? undefined
+				: own(settings.identities, role.fallback);
+		if (role.fallback === undefined || fallback?.mode !== "token") {
+			throw new GitHubError(
+				board.ownerType === "user"
+					? `${roleName}: an App cannot reach the user-owned board of ${board.owner}, and the role names no token fallback`
+					: `${roleName}: the App of ${role.identity} is not installed for ${board.owner}, and the role names no token fallback`,
+			);
+		}
+		return api(
+			role.fallback,
+			tokenAuth(role.fallback, fallback),
+			tokenLogin(role.fallback, fallback),
+		);
+	}
+
 	return {
 		forToken: (name, identity) =>
 			api(name, tokenAuth(name, identity), tokenLogin(name, identity)),
 
 		async forRole(settings, roleName, owner) {
-			if (!login.safeParse(owner).success) {
-				throw new GitHubError("the owner is not a GitHub login");
-			}
-			const role = own(settings.roles, roleName);
-			if (role === undefined) {
-				throw new GitHubError(
-					/^[a-z][a-z0-9-]{0,63}$/.test(roleName)
-						? `no role is named ${roleName}`
-						: "the role name is not valid",
-				);
-			}
-			const board = settings.boards.find(
-				(entry) => entry.owner.toLowerCase() === owner.toLowerCase(),
-			);
-			if (board === undefined) {
-				throw new GitHubError(`${owner} owns no board in the settings`);
-			}
-
-			const primary = own(settings.identities, role.identity);
-			if (primary === undefined) {
-				throw new GitHubError(
-					`${roleName}: no identity is named ${role.identity}`,
-				);
-			}
-			if (primary.mode === "token") {
-				return api(
-					role.identity,
-					tokenAuth(role.identity, primary),
-					tokenLogin(role.identity, primary),
-				);
-			}
-			if (board.ownerType === "organization") {
-				const id = await installationFor(role.identity, primary, board.owner);
-				if (id !== null) {
-					return api(
-						role.identity,
-						appAuth(role.identity, primary, board.owner, id),
-						appLogin(role.identity, primary),
-					);
-				}
-			}
-
-			const fallback =
-				role.fallback === undefined
-					? undefined
-					: own(settings.identities, role.fallback);
-			if (role.fallback === undefined || fallback?.mode !== "token") {
-				throw new GitHubError(
-					board.ownerType === "user"
-						? `${roleName}: an App cannot reach the user-owned board of ${board.owner}, and the role names no token fallback`
-						: `${roleName}: the App of ${role.identity} is not installed for ${board.owner}, and the role names no token fallback`,
-				);
-			}
-			return api(
-				role.fallback,
-				tokenAuth(role.fallback, fallback),
-				tokenLogin(role.fallback, fallback),
+			return actingAs(
+				roleName,
+				await roleApi(settings, roleName, owner).catch(asRole(roleName)),
 			);
 		},
 	};

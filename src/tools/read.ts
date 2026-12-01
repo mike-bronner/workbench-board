@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { issueFields, issueTypes } from "../board/issues.js";
 import {
 	type Blockers,
 	type BoardItem,
@@ -91,6 +92,14 @@ const boardRef = (board: Board) => ({
 	number: board.number,
 });
 
+async function catalog(name: string, read: () => Promise<unknown>) {
+	try {
+		return { [name]: await read() };
+	} catch (error) {
+		return { [name]: null, [`${name}_error`]: safeMessage(error) };
+	}
+}
+
 async function getItem(
 	{ client, registry }: ToolContext,
 	input: z.output<typeof getInput>,
@@ -125,6 +134,12 @@ async function getItem(
 		item,
 		fields,
 		field_catalog: await fieldCatalog(github, projectId),
+		...(board.config.ownerType === "user"
+			? { issue_types: null, issue_fields: null }
+			: {
+					...(await catalog("issue_types", () => issueTypes(github, key))),
+					...(await catalog("issue_fields", () => issueFields(github, key))),
+				}),
 	};
 	if (!input.blockers) return result;
 	let blockers: Blockers | { blocked_by: null; has_open_blockers: null };
@@ -322,7 +337,7 @@ export function registerReadTools(server: McpServer, context: ToolContext) {
 		"get_item",
 		{
 			description:
-				"Get an item by owner/repo#number with its board field values and the board's field catalog. A repo on no board, or an item not on its board, is a normal answer with found false. With blockers, adds the issues that block it; has_open_blockers is null when it is unknown, and null means do not proceed.",
+				"Get an item by owner/repo#number with its board field values, the board's field catalog, the owner's issue types and the repository's single-select issue fields. The issue catalogs are null on a user-owned repository, and null with an error key when GitHub cannot list them. A repo on no board, or an item not on its board, is a normal answer with found false. With blockers, adds the issues that block it; has_open_blockers is null when it is unknown, and null means do not proceed.",
 			inputSchema: getInput,
 			annotations: readOnly,
 		},

@@ -330,7 +330,11 @@ const blockersAnswer = z.object({
 		.nullable(),
 });
 
-function parsed<T>(schema: z.ZodType<T>, answer: unknown, what: string): T {
+export function parsed<T>(
+	schema: z.ZodType<T>,
+	answer: unknown,
+	what: string,
+): T {
 	const result = schema.safeParse(answer);
 	if (!result.success) {
 		throw new GitHubError(`GitHub's ${what} answer is not usable`);

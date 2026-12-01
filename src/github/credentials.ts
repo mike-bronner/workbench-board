@@ -7,11 +7,35 @@ export type Identity = Settings["identities"][string];
 export type TokenIdentity = Extract<Identity, { mode: "token" }>;
 export type AppIdentity = Extract<Identity, { mode: "app" }>;
 
+export class CredentialError extends GitHubError {
+	constructor(
+		readonly identity: string,
+		private readonly detail: string,
+		readonly role?: string,
+	) {
+		super(`${identity}: ${detail}`);
+		this.name = "CredentialError";
+	}
+
+	forRole(role: string): CredentialError {
+		return new CredentialError(this.identity, this.detail, role);
+	}
+}
+
+function credential(name: string, token: string, source: string): string {
+	try {
+		return usableToken(token, source);
+	} catch {
+		throw new CredentialError(name, `${source} is not a usable token`);
+	}
+}
+
 function fromEnv(name: string, variable: string): string {
 	const value = process.env[variable]?.trim();
 	if (value === undefined || value === "") {
-		throw new GitHubError(
-			`${name}: the environment variable ${variable} is not set`,
+		throw new CredentialError(
+			name,
+			`the environment variable ${variable} is not set`,
 		);
 	}
 	return value;
@@ -26,9 +50,10 @@ export async function tokenFor(
 	identity: TokenIdentity,
 ): Promise<string> {
 	if (isCI()) {
-		return usableToken(
+		return credential(
+			name,
 			fromEnv(name, identity.env),
-			`${name}: the value of ${identity.env}`,
+			`the value of ${identity.env}`,
 		);
 	}
 	const args = ["auth", "token", "--hostname", "github.com"];
@@ -38,15 +63,16 @@ export async function tokenFor(
 		output = await run("gh", args);
 	} catch (error) {
 		if (missingTool(error)) {
-			throw new GitHubError(`${name}: the gh CLI is not installed`);
+			throw new CredentialError(name, "the gh CLI is not installed");
 		}
-		throw new GitHubError(
+		throw new CredentialError(
+			name,
 			identity.login === undefined
-				? `${name}: gh has no active login. Run gh auth login.`
-				: `${name}: gh has no token for the login ${identity.login}. Run gh auth login and sign in as ${identity.login}.`,
+				? "gh has no active login. Run gh auth login."
+				: `gh has no token for the login ${identity.login}. Run gh auth login and sign in as ${identity.login}.`,
 		);
 	}
-	return usableToken(output.trim(), `${name}: the token gh gave`);
+	return credential(name, output.trim(), "the token gh gave");
 }
 
 function parseKey(text: string): KeyObject | undefined {
@@ -85,16 +111,17 @@ export async function privateKeyFor(
 				"-w",
 			]);
 		} catch (error) {
-			throw new GitHubError(
+			throw new CredentialError(
+				name,
 				missingTool(error)
-					? `${name}: the macOS Keychain is not available on this machine`
-					: `${name}: ${source} could not be read`,
+					? "the macOS Keychain is not available on this machine"
+					: `${source} could not be read`,
 			);
 		}
 	}
 	const key = parseKey(text);
 	if (key === undefined) {
-		throw new GitHubError(`${name}: ${source} holds no RSA private key`);
+		throw new CredentialError(name, `${source} holds no RSA private key`);
 	}
 	return key;
 }

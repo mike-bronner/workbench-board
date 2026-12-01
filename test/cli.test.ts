@@ -13,12 +13,15 @@ const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as {
 const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 
 const tools = [
+	"add_comment",
 	"claim_item",
 	"describe_board",
 	"get_item",
 	"list_items",
 	"move_item",
 	"release_item",
+	"submit_review",
+	"update_fields",
 ];
 const toolNames = (listed: { tools: { name: string }[] }) =>
 	listed.tools.map((tool) => tool.name).sort();

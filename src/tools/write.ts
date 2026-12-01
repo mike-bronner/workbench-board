@@ -2,14 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
+	clearable,
 	clearFieldValue,
+	fieldByName,
 	fieldNamed,
+	fieldWrite,
 	setFieldValue,
 	textValue,
 } from "../board/fields.js";
+import { applyIssuePriority, applyIssueType } from "../board/issues.js";
 import {
 	type FieldDefinition,
 	fieldCatalog,
+	parsed,
 	type ResolvedItem,
 	resolveItem,
 } from "../board/items.js";
@@ -17,14 +22,18 @@ import {
 	type Board,
 	BoardError,
 	boardLabel,
+	itemKey,
 	movesFrom,
 	parseItemKey,
+	same,
 	stateNamed,
 	statesOf,
 } from "../board/model.js";
+import { postComment, submitReview } from "../github/authorship.js";
 import type { GitHubApi } from "../github/client.js";
+import { GitHubError } from "../github/http.js";
 import type { ToolContext } from "./read.js";
-import { answer } from "./respond.js";
+import { answer, safeMessage } from "./respond.js";
 
 const settleMs = 3_000;
 
@@ -60,6 +69,71 @@ const moveInput = z.object({
 		.describe(
 			"The target logical state, such as review, or the board's own Status column name in any case.",
 		),
+});
+
+const body = z
+	.string()
+	.max(60_000)
+	.regex(/\S/, { error: "the body must not be empty" });
+const pullRequest = z
+	.int()
+	.min(1)
+	.max(9_999_999_999)
+	.optional()
+	.describe("A pull request number in the item's repository.");
+
+const commentInput = z.object({
+	item,
+	role,
+	body: body.describe(
+		"The comment in Markdown. The role's footer and marker are added.",
+	),
+	pull_request: pullRequest.describe(
+		"Comment on this pull request's conversation in the item's repository instead of on the item.",
+	),
+});
+const reviewInput = z.object({
+	item,
+	role,
+	decision: z.enum(["approve", "request_changes"], {
+		error: "the decision must be approve or request_changes",
+	}),
+	body: body.describe(
+		"The review in Markdown. The role's footer and marker are added.",
+	),
+	pull_request: pullRequest.describe(
+		"The pull request to review in the item's repository. Needed when the item is an issue.",
+	),
+});
+const fieldsInput = z.object({
+	item,
+	role,
+	fields: z
+		.record(
+			z.string().min(1).max(200),
+			z.union([z.string().max(4_096), z.number(), z.null()]),
+		)
+		.refine((fields) => Object.keys(fields).length > 0, {
+			error: "name at least one field",
+		})
+		.refine((fields) => Object.keys(fields).length <= 50, {
+			error: "name at most 50 fields",
+		})
+		.describe(
+			"Board field names in any case, each with its new value: text, a number, a date as YYYY-MM-DD, an option name or id, or an iteration title or id. null clears the value. The key Type sets the issue's own type, never a board field. Status and the claim fields are refused: move_item and claim_item own them.",
+		),
+});
+
+const reviewEvents = {
+	approve: "APPROVE",
+	request_changes: "REQUEST_CHANGES",
+} as const;
+
+const commentAnswer = z.object({ id: z.int(), html_url: z.string() });
+const reviewAnswer = z.object({
+	id: z.int(),
+	html_url: z.string(),
+	state: z.string(),
 });
 
 interface Target {
@@ -310,6 +384,196 @@ async function moveItem(
 	return { moved: true, item: input.item, from, to, status: option.name };
 }
 
+async function pullRequestOf(
+	github: GitHubApi,
+	repository: string,
+	number: number,
+): Promise<void> {
+	try {
+		await github.rest("GET", `/repos/${repository}/pulls/${number}`);
+	} catch (error) {
+		if (error instanceof GitHubError && error.status === 404) {
+			throw new BoardError(`${repository} has no pull request #${number}`);
+		}
+		throw error;
+	}
+}
+
+async function addComment(
+	context: ToolContext,
+	input: z.output<typeof commentInput>,
+) {
+	const { github, resolved } = await target(context, input);
+	const { repo, number } = resolved.item;
+	const on = input.pull_request ?? number;
+	if (input.pull_request !== undefined) {
+		await pullRequestOf(github, repo, on);
+	}
+	const comment = parsed(
+		commentAnswer,
+		await postComment(github, input.role, repo, on, input.body),
+		"comment",
+	);
+	return {
+		commented: true,
+		item: input.item,
+		on: itemKey(repo, on),
+		comment_id: comment.id,
+		url: comment.html_url,
+	};
+}
+
+async function reviewPullRequest(
+	context: ToolContext,
+	input: z.output<typeof reviewInput>,
+) {
+	const { github, resolved } = await target(context, input);
+	const { repo, kind } = resolved.item;
+	const number =
+		input.pull_request ??
+		(kind === "pull_request" ? resolved.item.number : undefined);
+	if (number === undefined) {
+		throw new BoardError(
+			`${input.item} is an issue, so name the pull_request to review`,
+		);
+	}
+	const review = parsed(
+		reviewAnswer,
+		await submitReview(
+			github,
+			input.role,
+			repo,
+			number,
+			reviewEvents[input.decision],
+			input.body,
+		),
+		"review",
+	);
+	return {
+		reviewed: true,
+		item: input.item,
+		pull_request: itemKey(repo, number),
+		decision: input.decision,
+		review_id: review.id,
+		state: review.state,
+		url: review.html_url,
+	};
+}
+
+type Requested = string | number | null;
+
+async function issueWrites(
+	board: Board,
+	github: GitHubApi,
+	resolved: ResolvedItem,
+	requested: { type?: Requested; priority?: number | null },
+) {
+	const { item } = resolved;
+	const skip =
+		item.kind !== "issue"
+			? `skipped: ${item.key} is a pull request, and only an issue has an issue type and issue fields`
+			: board.config.ownerType === "user"
+				? `skipped: ${item.repo} is user-owned, and only an organization's repositories have issue types and issue fields`
+				: undefined;
+	const outcome = async (work: () => Promise<string>) => {
+		if (skip !== undefined) return skip;
+		try {
+			return await work();
+		} catch (error) {
+			return `skipped: ${safeMessage(error)}`;
+		}
+	};
+	const key = parseItemKey(item.key);
+	const { type, priority } = requested;
+	return {
+		...(priority === undefined
+			? {}
+			: {
+					priority: await outcome(async () =>
+						priority === null
+							? "skipped: the board Priority was not set to a number"
+							: applyIssuePriority(github, key, item.content_id, priority),
+					),
+				}),
+		type: await outcome(async () =>
+			type === undefined || typeof type === "string"
+				? applyIssueType(github, key, item.content_id, type)
+				: "skipped: the Type is not an issue type name",
+		),
+	};
+}
+
+async function updateFields(
+	context: ToolContext,
+	input: z.output<typeof fieldsInput>,
+) {
+	const { board, github, resolved } = await target(context, input);
+	const catalog = await fieldCatalog(github, resolved.projectId);
+	const { byField, atField } = board.settings.claims;
+	const applied: {
+		field: string;
+		type: string;
+		value: string | number | null;
+	}[] = [];
+	const errors: { field: string; error: string }[] = [];
+	const seen = new Set<string>();
+	const requested: { type?: Requested; priority?: number | null } = {};
+	for (const [name, value] of Object.entries(input.fields)) {
+		try {
+			if (same(name, "Type")) {
+				if (requested.type !== undefined) {
+					throw new BoardError('the field "Type" is named more than once');
+				}
+				requested.type = value;
+				if (typeof value !== "string") {
+					throw new BoardError("the issue Type takes an issue type name");
+				}
+				continue;
+			}
+			const field = fieldByName(catalog, name);
+			if (field === undefined) {
+				throw new BoardError(`the board has no field named "${name}"`);
+			}
+			if (seen.has(field.id)) {
+				throw new BoardError(
+					`the field "${field.name}" is named more than once`,
+				);
+			}
+			seen.add(field.id);
+			if (same(field.name, "Priority")) requested.priority = null;
+			if (same(field.name, "Status")) {
+				throw new BoardError(
+					'the field "Status" is set by move_item, which checks the role\'s transitions',
+				);
+			}
+			if (same(field.name, byField) || same(field.name, atField)) {
+				throw new BoardError(
+					`the field "${field.name}" holds the claim, which only claim_item and release_item write`,
+				);
+			}
+			if (value === null) {
+				await clearFieldValue(github, resolved, clearable(field));
+				applied.push({ field: field.name, type: field.type, value: null });
+				continue;
+			}
+			const write = fieldWrite(field, value);
+			await setFieldValue(github, resolved, field, write.input);
+			applied.push({ field: field.name, type: field.type, value: write.shown });
+			if (same(field.name, "Priority") && typeof write.shown === "number") {
+				requested.priority = write.shown;
+			}
+		} catch (error) {
+			errors.push({ field: name, error: safeMessage(error) });
+		}
+	}
+	return {
+		item: input.item,
+		applied,
+		errors,
+		issue: await issueWrites(board, github, resolved, requested),
+	};
+}
+
 export function registerWriteTools(server: McpServer, context: ToolContext) {
 	const write = { readOnlyHint: false, openWorldHint: true };
 	server.registerTool(
@@ -341,5 +605,35 @@ export function registerWriteTools(server: McpServer, context: ToolContext) {
 			annotations: { ...write, destructiveHint: false, idempotentHint: true },
 		},
 		answer((input) => moveItem(context, input)),
+	);
+	server.registerTool(
+		"add_comment",
+		{
+			description:
+				"Comment on an item as the role's identity, or with pull_request on that pull request's conversation in the item's repository. The comment ends with the role's footer and hidden marker. Returns the comment id and url.",
+			inputSchema: commentInput,
+			annotations: { ...write, destructiveHint: false, idempotentHint: false },
+		},
+		answer((input) => addComment(context, input)),
+	);
+	server.registerTool(
+		"submit_review",
+		{
+			description:
+				"Approve or request changes on a pull request as the role's identity, with a body that ends with the role's footer and hidden marker. Name the pull request as the item, or name the item's issue and pass pull_request. A review by the pull request's own author is refused before anything is written.",
+			inputSchema: reviewInput,
+			annotations: { ...write, destructiveHint: false, idempotentHint: false },
+		},
+		answer((input) => reviewPullRequest(context, input)),
+	);
+	server.registerTool(
+		"update_fields",
+		{
+			description:
+				"Set or clear board fields of an item by field name in any case: text, number, date, single select by option name or id, and iteration by title or id. Each field succeeds or fails on its own, in applied and errors. Status and the claim fields are refused. On an issue in an organization's repository, a numeric Priority also sets the issue's own Priority field by WSJF bucket (13 and up Urgent, 6 High, 3 Medium, below 3 Low), and the issue type is set to Type when named, or to PBI when the issue has none. These issue writes are best effort, never fail the board writes, and are reported in issue.",
+			inputSchema: fieldsInput,
+			annotations: { ...write, destructiveHint: true, idempotentHint: true },
+		},
+		answer((input) => updateFields(context, input)),
 	);
 }
