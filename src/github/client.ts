@@ -31,6 +31,7 @@ export interface GitHubApi {
 export interface GitHubClient {
 	forRole(settings: Settings, role: string, owner: string): Promise<GitHubApi>;
 	forToken(name: string, identity: TokenIdentity): GitHubApi;
+	loginOf(settings: Settings, identity: string): Promise<string>;
 }
 
 interface Expiring {
@@ -339,6 +340,16 @@ export function createGitHubClient(): GitHubClient {
 	return {
 		forToken: (name, identity) =>
 			api(name, tokenAuth(name, identity), tokenLogin(name, identity)),
+
+		async loginOf(settings, name) {
+			const identity = own(settings.identities, name);
+			if (identity === undefined) {
+				throw new GitHubError(`no identity is named ${name}`);
+			}
+			return identity.mode === "token"
+				? tokenLogin(name, identity)()
+				: appLogin(name, identity)();
+		},
 
 		async forRole(settings, roleName, owner) {
 			return actingAs(

@@ -40,11 +40,11 @@ const settleMs = 3_000;
 const name = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, {
 	error: "use lowercase letters, digits and hyphens, starting with a letter",
 });
-const item = z
+export const item = z
 	.string()
 	.max(200)
 	.describe("The item as owner/repo#number, an issue or a pull request.");
-const role = name.describe("The role that acts, as its own identity.");
+export const role = name.describe("The role that acts, as its own identity.");
 
 const claimInput = z.object({ item, role });
 const releaseInput = z.object({
@@ -165,7 +165,7 @@ async function resolveOn(
 	return resolution.resolved;
 }
 
-async function target(
+export async function target(
 	{ client, registry }: ToolContext,
 	input: { item: string; role: string },
 ): Promise<Target> {

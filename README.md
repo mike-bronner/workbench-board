@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards, claims and releases items, moves items between states, comments, reviews pull requests, and sets board fields. It has no acceptance-criteria, issue-creation, link or next-item tools yet.
+This release reads boards, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, and sets and ticks acceptance criteria. It has no issue-creation, link or next-item tools yet.
 
 ## Run the server locally
 
@@ -120,6 +120,14 @@ Every tool takes a `role`, and acts as that role's identity. An item is named `o
 - On an issue in an organization's repository, `update_fields` also writes the issue itself. These writes are best effort: they never fail the board writes, and `issue` reports each outcome. They are skipped on a pull request and on a user-owned repository.
   - When it sets the board Priority to a number, it sets the repository's issue Priority field by WSJF bucket: 13 and up is Urgent, 6 and up High, 3 and up Medium, and below 3 Low. When the field lacks that bucket, it takes the nearest bucket the field has, the higher one first.
   - It sets the issue type to `Type` when it is named. Otherwise it sets the type to PBI, but only when the issue has no type.
+
+### Acceptance criteria
+
+An issue's acceptance criteria live in one managed comment, never in the issue body. The managed comment is the first comment on the issue, across every page of comments, whose first line is `<!-- acceptance-criteria -->` and whose author is the login of an identity that one of the board's roles names. That covers each role's identity, an App's bot login whether or not the App is installed, and its fallback token identity's user login. So a comment written under a role's other identity, before an App was installed or after it was removed, is still found. A marker comment by anyone else is ignored. Both tools refuse a pull request, and refuse when any of these logins cannot be resolved, because the managed comment cannot be told apart then. A refusal writes nothing.
+
+- `set_acceptance_criteria` takes the criteria as a Markdown checklist, without a heading. It writes `<!-- acceptance-criteria -->`, a blank line, `## Acceptance Criteria`, a blank line and the trimmed criteria, followed by the role's footer and marker. It updates the managed comment, or creates one when there is none. A criterion whose text was ticked before stays ticked, and changed wording starts unticked. It checks, in order, that every identity the roles name resolves, that the new criteria parse, that every page of comments lists, and that the existing managed comment parses. It answers `comment_action`, `created` or `updated`.
+- `tick_acceptance_criteria` ticks criteria by their exact text. Texts are trimmed and de-duplicated. It ticks every line that carries a named text, and changes only the box character, so the comment keeps its footer and its one role marker. It ticks nothing when the issue has no managed comment, when the comment cannot be parsed, or when any named text is missing, and the refusal names the missing texts. A text that is ticked on every line goes to `already_ticked`. When nothing is left to tick, it writes nothing. It answers `ticked`, `already_ticked` and `comment_action`, `updated` or `unchanged`.
+- A criterion is a GitHub task-list item: a `-`, `*` or `+` bullet or an ordered item, also inside a blockquote, at any indent, with a `[ ]`, `[x]` or `[X]` box. Lines inside a code fence are never criteria, and an item with no text is ignored. Two lines can carry the same text. A comment that is not well-formed text cannot be parsed.
 
 ## Identity rules
 

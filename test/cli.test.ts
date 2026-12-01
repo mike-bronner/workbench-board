@@ -20,7 +20,9 @@ const tools = [
 	"list_items",
 	"move_item",
 	"release_item",
+	"set_acceptance_criteria",
 	"submit_review",
+	"tick_acceptance_criteria",
 	"update_fields",
 ];
 const toolNames = (listed: { tools: { name: string }[] }) =>

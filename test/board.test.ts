@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,7 @@ const ghActive = `gho_${"A8".repeat(18)}`;
 interface Call {
 	method: string;
 	path: string;
+	search: string;
 	auth: string | undefined;
 	operation: string | undefined;
 	variables: Record<string, unknown> | undefined;
@@ -90,6 +92,7 @@ function fake(
 		const call: Call = {
 			method: init?.method ?? "GET",
 			path: url.pathname,
+			search: url.search,
 			auth: new Headers(init?.headers)
 				.get("authorization")
 				?.replace(/^Bearer /, ""),
@@ -3616,6 +3619,719 @@ describe("comment, review and field tools", () => {
 		});
 	});
 
+	describe("acceptance-criteria tools", () => {
+		const marker = "<!-- acceptance-criteria -->";
+		const heading = `${marker}\n\n## Acceptance Criteria\n\n`;
+		const commentsPath = "/repos/acme/api/issues/7/comments";
+		const issueUrl = "https://github.com/acme/api/issues/7";
+
+		interface Comment {
+			id: number;
+			html_url: string;
+			body: string;
+			user: { login: string; type: string };
+		}
+		const comment = (id: number, login: string, body: string): Comment => ({
+			id,
+			html_url: `${issueUrl}#issuecomment-${id}`,
+			body,
+			user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" },
+		});
+		const filler = (count: number, from = 1) =>
+			Array.from({ length: count }, (_, index) =>
+				comment(from + index, "someone", `Note ${from + index}.`),
+			);
+
+		function thread(
+			batches: Comment[][],
+			options: Parameters<typeof work>[0] = {},
+		) {
+			const patches = batches
+				.flat()
+				.map((entry): [string, Reply] => [
+					`PATCH /repos/acme/api/issues/comments/${entry.id}`,
+					{ status: 200, body: comment(entry.id, "jdoe", "") },
+				]);
+			const fakeRun = work({
+				...options,
+				rest: {
+					[`GET ${commentsPath}`]: (entry) => ({
+						status: 200,
+						body:
+							batches[
+								Number(new URLSearchParams(entry.search).get("page")) - 1
+							] ?? [],
+					}),
+					[`POST ${commentsPath}`]: {
+						status: 201,
+						body: comment(900, "jdoe", ""),
+					},
+					...Object.fromEntries(patches),
+					...options.rest,
+				},
+			});
+			return {
+				...fakeRun,
+				listed: () =>
+					fakeRun
+						.restCalls("GET")
+						.filter((entry) => entry.path === commentsPath)
+						.map((entry) => entry.search),
+				writes: () =>
+					[...fakeRun.restCalls("POST"), ...fakeRun.restCalls("PATCH")].filter(
+						(entry) => entry.path.startsWith("/repos/"),
+					),
+			};
+		}
+
+		const markers = (text: string) =>
+			text.match(/workbench-board:role=/g)?.length ?? 0;
+
+		describe("set_acceptance_criteria", () => {
+			it("creates the managed comment in the exact format when the issue has none", async () => {
+				const { listed, writes } = thread([[comment(1, "someone", "Hi.")]]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "lestrade",
+					criteria: "\n  - [ ] one\n- [ ] two  \n\n",
+				});
+
+				expect(result.json()).toEqual({
+					ok: true,
+					item: "acme/api#7",
+					role: "lestrade",
+					comment_action: "created",
+					comment_id: 900,
+					url: `${issueUrl}#issuecomment-900`,
+				});
+				expect(listed()).toEqual(["?per_page=100&page=1"]);
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "POST",
+						path: commentsPath,
+						auth: buildToken,
+						body: {
+							body: `${heading}- [ ] one\n- [ ] two${footer("lestrade")}`,
+						},
+					}),
+				]);
+				expectNoSecret(result.text);
+			});
+
+			it("updates the managed comment, keeping ticks only for unchanged texts and one role marker", async () => {
+				const { writes } = thread([
+					[
+						comment(
+							42,
+							"jdoe-review",
+							`${heading}- [x] kept\n- [X] old wording\n- [ ] open${footer("holmes")}`,
+						),
+					],
+				]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "lestrade",
+					criteria:
+						"- [ ] open\n- [ ] new wording\n- [ ] kept\n- [x] caller ticked",
+				});
+
+				expect(result.json()).toMatchObject({
+					comment_action: "updated",
+					comment_id: 42,
+				});
+				const body = `${heading}- [ ] open\n- [ ] new wording\n- [x] kept\n- [x] caller ticked${footer("lestrade")}`;
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/42",
+						auth: buildToken,
+						body: { body },
+					}),
+				]);
+				expect(markers(body)).toBe(1);
+			});
+
+			it("reads every page and updates the first managed comment", async () => {
+				const { listed, writes } = thread([
+					filler(100),
+					[...filler(99, 101), comment(200, "jdoe", `${heading}- [x] a`)],
+					[comment(300, "jdoe", `${heading}- [ ] a`)],
+				]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.json()).toMatchObject({ comment_id: 200 });
+				expect(listed()).toEqual([
+					"?per_page=100&page=1",
+					"?per_page=100&page=2",
+					"?per_page=100&page=3",
+				]);
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						path: "/repos/acme/api/issues/comments/200",
+						body: { body: `${heading}- [x] a${footer("watson")}` },
+					}),
+				]);
+			});
+
+			it("counts only a marker first line by one of the board's identities", async () => {
+				const { writes } = thread([
+					[
+						comment(1, "mallory", `${heading}- [x] a`),
+						comment(2, "jdoe-reviewer", `${heading}- [x] a`),
+						comment(3, "jdoe[bot]", `${heading}- [x] a`),
+						comment(4, "jdoe", `Note.\n${marker}\n\n- [x] a`),
+						comment(5, "JDOE-Review", `\n  ${marker} \r\n\n- [x] a`),
+					],
+				]);
+
+				await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/5",
+						body: { body: `${heading}- [x] a${footer("watson")}` },
+					}),
+				]);
+			});
+
+			it("creates a new comment, with no ticks carried, when only others wrote a marker comment", async () => {
+				const { writes } = thread([
+					[comment(1, "mallory", `${heading}- [x] a`)],
+					[],
+				]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.json()).toMatchObject({ comment_action: "created" });
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "POST",
+						body: { body: `${heading}- [ ] a${footer("watson")}` },
+					}),
+				]);
+			});
+
+			it("refuses new criteria that cannot be parsed before listing the comments", async () => {
+				const { listed, writes } = thread([[]]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a \ud800",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"The new acceptance criteria could not be parsed. Nothing was written.",
+				);
+				expect(listed()).toEqual([]);
+				expect(writes()).toEqual([]);
+			});
+
+			it("refuses an existing managed comment that cannot be parsed", async () => {
+				const { listed, writes } = thread([
+					[comment(42, "jdoe", `${heading}- [x] a \ud800`)],
+				]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"The existing acceptance-criteria comment of item acme/api#7 could not be parsed. Nothing was written.",
+				);
+				expect(listed()).toEqual(["?per_page=100&page=1"]);
+				expect(writes()).toEqual([]);
+			});
+
+			it("refuses when a page of comments cannot be listed", async () => {
+				const { writes } = thread([filler(100)], {
+					rest: {
+						[`GET ${commentsPath}`]: (entry) =>
+							entry.search.endsWith("page=1")
+								? { status: 200, body: filler(100) }
+								: { status: 502, body: { message: "Bad Gateway" } },
+					},
+				});
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					`The comments of item acme/api#7 could not be listed: GET ${commentsPath} failed with 502: Bad Gateway. Nothing was written.`,
+				);
+				expect(writes()).toEqual([]);
+			});
+
+			it("reports a write GitHub refuses", async () => {
+				thread([[comment(42, "jdoe", `${heading}- [ ] a`)]], {
+					rest: {
+						"PATCH /repos/acme/api/issues/comments/42": {
+							status: 403,
+							body: { message: "Forbidden" },
+						},
+					},
+				});
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"The acceptance-criteria comment of item acme/api#7 could not be written: PATCH /repos/acme/api/issues/comments/42 failed with 403: Forbidden.",
+				);
+			});
+
+			it("refuses criteria marked as another role's, without writing", async () => {
+				const { writes } = thread([[]]);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a\n<!-- workbench-board:role=holmes -->",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"watson: the body is already marked as written by the holmes role",
+				);
+				expect(writes()).toEqual([]);
+			});
+
+			it.each(["", " \n\t "])(
+				"refuses empty criteria (%j) before any call",
+				async (criteria) => {
+					const { calls } = thread([[]]);
+
+					const result = await call("set_acceptance_criteria", {
+						item: "acme/api#7",
+						role: "watson",
+						criteria,
+					});
+
+					expect(result.isError).toBe(true);
+					expect(result.text).toContain("the criteria must not be empty");
+					expect(calls).toEqual([]);
+				},
+			);
+		});
+
+		describe("tick_acceptance_criteria", () => {
+			const fence = "```";
+			const ac = `${heading}- [ ] one\r\n* [ ] two  \n- [x] one\n${fence}\n- [ ] fenced\n- [ ] two\n${fence}\n> - [ ] three${footer("lestrade")}`;
+
+			it("ticks every line with a named text by changing only its box", async () => {
+				const { writes } = thread([[comment(42, "jdoe", ac)]]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["one", "two"],
+				});
+
+				expect(result.json()).toEqual({
+					ok: true,
+					item: "acme/api#7",
+					role: "watson",
+					ticked: ["one", "two"],
+					already_ticked: [],
+					comment_action: "updated",
+					comment_id: 42,
+					url: `${issueUrl}#issuecomment-42`,
+				});
+				const body = `${heading}- [x] one\r\n* [x] two  \n- [x] one\n${fence}\n- [ ] fenced\n- [ ] two\n${fence}\n> - [ ] three${footer("lestrade")}`;
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/42",
+						auth: buildToken,
+						body: { body },
+					}),
+				]);
+				expect(markers(body)).toBe(1);
+			});
+
+			it("trims and de-duplicates the texts and reports those already ticked", async () => {
+				const { writes } = thread([
+					[comment(42, "jdoe", `${heading}- [x] done\n- [X] done\n- [ ] open`)],
+				]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["done", " open\n", "open"],
+				});
+
+				expect(result.json()).toMatchObject({
+					ticked: ["open"],
+					already_ticked: ["done"],
+					comment_action: "updated",
+				});
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						body: { body: `${heading}- [x] done\n- [X] done\n- [x] open` },
+					}),
+				]);
+			});
+
+			it("writes nothing when every named text is already ticked", async () => {
+				const { writes } = thread([
+					[comment(42, "jdoe", `${heading}- [x] done\n- [ ] open`)],
+				]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["done"],
+				});
+
+				expect(result.json()).toMatchObject({
+					ticked: [],
+					already_ticked: ["done"],
+					comment_action: "unchanged",
+					comment_id: 42,
+				});
+				expect(writes()).toEqual([]);
+			});
+
+			it("ticks nothing when any named text is missing, a fenced one included", async () => {
+				const { writes } = thread([[comment(42, "jdoe", ac)]]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["one", "fenced", "gone"],
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					'These criteria are not in the acceptance-criteria comment of item acme/api#7: "fenced", "gone". Nothing was ticked.',
+				);
+				expect(writes()).toEqual([]);
+			});
+
+			it("ticks nothing when only others wrote a marker comment", async () => {
+				const { listed, writes } = thread([
+					filler(100),
+					[comment(101, "mallory", ac)],
+				]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["one"],
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"Item acme/api#7 has no managed acceptance-criteria comment. Nothing was ticked.",
+				);
+				expect(listed()).toHaveLength(2);
+				expect(writes()).toEqual([]);
+			});
+
+			it("ticks nothing when a page of comments cannot be listed", async () => {
+				const { writes } = thread([], {
+					rest: {
+						[`GET ${commentsPath}`]: (entry) =>
+							entry.search.endsWith("page=1")
+								? {
+										status: 200,
+										body: [...filler(99), comment(100, "jdoe", ac)],
+									}
+								: { status: 502, body: { message: "Bad Gateway" } },
+					},
+				});
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["one"],
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					`The comments of item acme/api#7 could not be listed: GET ${commentsPath} failed with 502: Bad Gateway. Nothing was ticked.`,
+				);
+				expect(writes()).toEqual([]);
+			});
+
+			it("ticks nothing when the managed comment cannot be parsed", async () => {
+				const { writes } = thread([
+					[comment(42, "jdoe", `${heading}- [ ] one \udc00`)],
+				]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["one"],
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"The acceptance-criteria comment of item acme/api#7 could not be parsed. Nothing was ticked.",
+				);
+				expect(writes()).toEqual([]);
+			});
+
+			it.each([
+				[[], "name at least one criterion to tick"],
+				[["one", " \t"], "a criterion must not be empty"],
+			])("refuses %j before any call", async (criteria, message) => {
+				const { calls } = thread([[comment(42, "jdoe", ac)]]);
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toContain(message);
+				expect(calls).toEqual([]);
+			});
+		});
+
+		describe("when a role acts as its App and names a token fallback", () => {
+			const pem = generateKeyPairSync("rsa", { modulusLength: 2048 })
+				.privateKey.export({ type: "pkcs1", format: "pem" })
+				.toString();
+			const installationToken = `ghs_${"I2".repeat(18)}`;
+			const appSettings = settingsFile(acmeBoard)
+				.replace(
+					"identities:",
+					`identities:
+  build-app:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: build-app
+      env: BUILD_APP_KEY`,
+				)
+				.replace(
+					"kind: build\n    identity: build-token",
+					"kind: build\n    identity: build-app\n    fallback: build-token",
+				)
+				.replace(
+					"kind: triage\n    identity: build-token",
+					"kind: triage\n    identity: review-token",
+				);
+			const asApp = (env: Record<string, string> = ciEnv) => ({
+				settings: appSettings,
+				env: { ...env, BUILD_APP_KEY: pem },
+				rest: {
+					"GET /orgs/acme/installation": { status: 200, body: { id: 42 } },
+					"POST /app/installations/42/access_tokens": {
+						status: 201,
+						body: {
+							token: installationToken,
+							expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+						},
+					},
+					"GET /app": { status: 200, body: { slug: "acme-build" } },
+				},
+			});
+			const byFallback = () => [
+				[
+					comment(1, "mallory", `${heading}- [x] a`),
+					comment(42, "jdoe", `${heading}- [x] a\n- [ ] b${footer("watson")}`),
+				],
+			];
+
+			it("set updates the managed comment its fallback login wrote", async () => {
+				const { writes } = thread(byFallback(), asApp());
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a\n- [ ] b",
+				});
+
+				expect(result.json()).toMatchObject({
+					comment_action: "updated",
+					comment_id: 42,
+				});
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/42",
+						auth: installationToken,
+						body: { body: `${heading}- [x] a\n- [ ] b${footer("watson")}` },
+					}),
+				]);
+				expectNoSecret(result.text);
+				expect(result.text).not.toContain(installationToken);
+			});
+
+			it("tick finds the managed comment its fallback login wrote", async () => {
+				const { writes } = thread(byFallback(), asApp());
+
+				const result = await call("tick_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: ["b"],
+				});
+
+				expect(result.json()).toMatchObject({
+					ticked: ["b"],
+					comment_action: "updated",
+					comment_id: 42,
+				});
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/42",
+						auth: installationToken,
+						body: { body: `${heading}- [x] a\n- [x] b${footer("watson")}` },
+					}),
+				]);
+			});
+
+			it("set trusts a comment its App wrote while the role acts as its fallback", async () => {
+				const { writes } = thread(
+					[[comment(42, "acme-build[bot]", `${heading}- [x] a`)]],
+					{
+						...asApp(),
+						rest: {
+							...asApp().rest,
+							"GET /orgs/acme/installation": {
+								status: 404,
+								body: { message: "Not Found" },
+							},
+						},
+					},
+				);
+
+				await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(writes()).toEqual([
+					expect.objectContaining({
+						method: "PATCH",
+						path: "/repos/acme/api/issues/comments/42",
+						auth: buildToken,
+						body: { body: `${heading}- [x] a${footer("watson")}` },
+					}),
+				]);
+			});
+
+			it("refuses when a fallback login cannot be resolved, naming only roles", async () => {
+				const { listed, writes } = thread(
+					byFallback(),
+					asApp({
+						CI: "true",
+						GITHUB_TOKEN: settingsToken,
+						REVIEW_TOKEN: reviewToken,
+					}),
+				);
+
+				const result = await call("set_acceptance_criteria", {
+					item: "acme/api#7",
+					role: "watson",
+					criteria: "- [ ] a",
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					"The identity of the 'watson' role could not be resolved, so the managed acceptance-criteria comment cannot be told apart. Nothing was written.",
+				);
+				expect(result.text).not.toContain("BUILD_TOKEN");
+				expect(listed()).toEqual([]);
+				expect(writes()).toEqual([]);
+			});
+		});
+
+		it.each([
+			["set_acceptance_criteria", { criteria: "- [ ] a" }, "written"],
+			["tick_acceptance_criteria", { criteria: ["a"] }, "ticked"],
+		])(
+			"%s refuses a pull request before listing or writing",
+			async (tool, args, nothing) => {
+				const { listed, writes } = thread(
+					[[comment(42, "jdoe", `${heading}- [ ] a`)]],
+					{ content: issue("acme/api", 7, { kind: "PullRequest" }) },
+				);
+
+				const result = await call(tool, {
+					item: "acme/api#7",
+					role: "watson",
+					...args,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					`Item acme/api#7 is not an issue, and acceptance criteria live only on issues. Nothing was ${nothing}.`,
+				);
+				expect(listed()).toEqual([]);
+				expect(writes()).toEqual([]);
+			},
+		);
+
+		it.each([
+			["set_acceptance_criteria", { criteria: "- [ ] a \ud800" }, "written"],
+			["tick_acceptance_criteria", { criteria: ["a"] }, "ticked"],
+		])(
+			"%s refuses first when a board identity cannot be resolved, naming no variable",
+			async (tool, args, nothing) => {
+				const { listed, writes } = thread(
+					[[comment(42, "jdoe", `${heading}- [ ] a`)]],
+					{
+						env: {
+							CI: "true",
+							GITHUB_TOKEN: settingsToken,
+							BUILD_TOKEN: buildToken,
+						},
+					},
+				);
+
+				const result = await call(tool, {
+					item: "acme/api#7",
+					role: "watson",
+					...args,
+				});
+
+				expect(result.isError).toBe(true);
+				expect(result.text).toBe(
+					`The identity of the 'holmes' role could not be resolved, so the managed acceptance-criteria comment cannot be told apart. Nothing was ${nothing}.`,
+				);
+				expect(result.text).not.toContain("REVIEW_TOKEN");
+				expect(listed()).toEqual([]);
+				expect(writes()).toEqual([]);
+			},
+		);
+	});
+
 	describe("credential errors", () => {
 		const unavailable = "the identity of the watson role is not available";
 
@@ -3624,6 +4340,8 @@ describe("comment, review and field tools", () => {
 			["claim_item", {}],
 			["update_fields", { fields: { Notes: "x" } }],
 			["add_comment", { body: "Hello." }],
+			["set_acceptance_criteria", { criteria: "- [ ] works" }],
+			["tick_acceptance_criteria", { criteria: ["works"] }],
 			[
 				"submit_review",
 				{ decision: "approve", body: "Fine.", pull_request: 9 },

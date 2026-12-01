@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createBoardRegistry } from "./board/registry.js";
 import { createGitHubClient } from "./github/client.js";
+import { registerCriteriaTools } from "./tools/criteria.js";
 import { registerReadTools } from "./tools/read.js";
 import { registerWriteTools } from "./tools/write.js";
 
@@ -18,5 +19,6 @@ export function createServer(): McpServer {
 	const context = { client, registry: createBoardRegistry(client) };
 	registerReadTools(server, context);
 	registerWriteTools(server, context);
+	registerCriteriaTools(server, context);
 	return server;
 }
