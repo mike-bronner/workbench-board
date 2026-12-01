@@ -2649,6 +2649,34 @@ describe("write tools", () => {
 	});
 });
 
+const readFailures: [string, Route, string][] = [
+	[
+		"a 502",
+		() => ({ status: 502, body: { message: "Bad gateway" } }),
+		"POST /graphql failed with 502: Bad gateway",
+	],
+	[
+		"a fetch that cannot reach GitHub",
+		() => Promise.reject(new Error("reset")),
+		"POST /graphql: GitHub could not be reached",
+	],
+	[
+		"a FORBIDDEN GraphQL error",
+		() => ({
+			status: 200,
+			body: {
+				errors: [
+					{
+						type: "FORBIDDEN",
+						message: "Resource not accessible by integration",
+					},
+				],
+			},
+		}),
+		"GraphQL request failed: Resource not accessible by integration",
+	],
+];
+
 describe("comment, review and field tools", () => {
 	const loginRoute: Route = (entry) =>
 		entry.auth === buildToken
@@ -4332,6 +4360,732 @@ describe("comment, review and field tools", () => {
 		);
 	});
 
+	describe("create_issue", () => {
+		const issuesPath = "/repos/acme/api/issues";
+		const createdReply = (repo: string, number: number): Reply => ({
+			status: 201,
+			body: {
+				number,
+				html_url: `https://github.com/${repo}/issues/${number}`,
+				node_id: `I_new${number}`,
+			},
+		});
+		const projectReply = (id: string): Reply => ({
+			status: 200,
+			body: { data: { repositoryOwner: { projectV2: { id } } } },
+		});
+		const addedReply: Reply = {
+			status: 200,
+			body: { data: { addProjectV2ItemById: { item: { id: "PVTI_new" } } } },
+		};
+
+		function creating(options: Parameters<typeof work>[0] = {}) {
+			return work({
+				...options,
+				rest: {
+					[`POST ${issuesPath}`]: createdReply("acme/api", 12),
+					...options.rest,
+				},
+				graphql: {
+					ProjectId: projectReply("PVT_acme4"),
+					AddProjectItem: addedReply,
+					...options.graphql,
+				},
+			});
+		}
+		const create = (args: Record<string, unknown> = {}) =>
+			call("create_issue", {
+				repo: "acme/api",
+				role: "lestrade",
+				title: "Add a dark mode",
+				body: "Users ask for a dark mode.",
+				...args,
+			});
+		const issueWrites = [
+			"IssueType",
+			"IssueTypes",
+			"SetIssueType",
+			"ProjectId",
+			"AddProjectItem",
+			"SetFieldValue",
+		];
+
+		it("creates the issue as the role with a marked body, types it PBI and adds it to the repo's board", async () => {
+			const { restCalls, operations, calls } = creating();
+
+			const result = await create();
+
+			expect(result.json()).toEqual({
+				created: true,
+				item: "acme/api#12",
+				url: "https://github.com/acme/api/issues/12",
+				type: "PBI",
+				board: { board: "acme#4", added: true, item_id: "PVTI_new" },
+			});
+			expect(restCalls("POST")).toEqual([
+				expect.objectContaining({
+					path: issuesPath,
+					auth: buildToken,
+					body: {
+						title: "Add a dark mode",
+						body: `Users ask for a dark mode.${footer("lestrade")}`,
+					},
+				}),
+			]);
+			expect(operations(...issueWrites)).toEqual([
+				["IssueTypes", { owner: "acme", name: "api" }],
+				["SetIssueType", { issue: "I_new12", type: "IT_pbi" }],
+				["ProjectId", { owner: "acme", number: 4 }],
+				["AddProjectItem", { project: "PVT_acme4", content: "I_new12" }],
+			]);
+			expect(
+				calls
+					.filter((entry) => entry.operation !== undefined)
+					.every((entry) => entry.auth === buildToken),
+			).toBe(true);
+			expectNoSecret(result.text);
+		});
+
+		it("sets a named type in any case", async () => {
+			const { operations } = creating();
+
+			const result = await create({ type: "bUG" });
+
+			expect(result.json().type).toBe("Bug");
+			expect(operations("SetIssueType")).toEqual([
+				["SetIssueType", { issue: "I_new12", type: "IT_bug" }],
+			]);
+		});
+
+		it("reports an unknown type as skipped, and still adds the issue to the board", async () => {
+			const { operations } = creating();
+
+			const result = await create({ type: "Epic" });
+
+			expect(result.json()).toMatchObject({
+				created: true,
+				type: 'skipped: no issue type named "Epic"',
+				board: { added: true },
+			});
+			expect(operations("SetIssueType")).toEqual([]);
+			expect(operations("AddProjectItem")).toHaveLength(1);
+		});
+
+		it("reports a failed type write as skipped, and still adds the issue to the board", async () => {
+			creating({
+				graphql: {
+					SetIssueType: {
+						status: 200,
+						body: { errors: [{ message: "Type refused" }] },
+					},
+				},
+			});
+
+			const result = await create();
+
+			expect(result.json()).toMatchObject({
+				created: true,
+				type: "skipped: GraphQL request failed: Type refused",
+				board: { added: true, item_id: "PVTI_new" },
+			});
+		});
+
+		it("skips the type on a user-owned repository, without asking, and adds the issue to that owner's board", async () => {
+			const { operations } = creating({
+				owner: "solo",
+				settings: settingsFile(soloBoard),
+				rest: { "POST /repos/solo/app/issues": createdReply("solo/app", 5) },
+				graphql: { ProjectId: projectReply("PVT_solo3") },
+			});
+
+			const result = await create({ repo: "solo/app", type: "Bug" });
+
+			expect(result.json()).toEqual({
+				created: true,
+				item: "solo/app#5",
+				url: "https://github.com/solo/app/issues/5",
+				type: "skipped: solo/app is user-owned, and only an organization's repositories have issue types",
+				board: { board: "solo#3", added: true, item_id: "PVTI_new" },
+			});
+			expect(operations(...issueWrites)).toEqual([
+				["ProjectId", { owner: "solo", number: 3 }],
+				["AddProjectItem", { project: "PVT_solo3", content: "I_new5" }],
+			]);
+		});
+
+		it.each([
+			[
+				"the add fails",
+				{
+					AddProjectItem: {
+						status: 200,
+						body: { errors: [{ message: "Project refused" }] },
+					},
+				},
+				"GraphQL request failed: Project refused",
+			],
+			[
+				"the board cannot be found",
+				{
+					ProjectId: {
+						status: 200,
+						body: { data: { repositoryOwner: { projectV2: null } } },
+					},
+				},
+				`GitHub finds no project acme#4 that build-token can read`,
+			],
+		])(
+			"reports the issue as created when %s, without failing the call",
+			async (_case, graphql, error) => {
+				const { operations } = creating({ graphql });
+
+				const result = await create();
+
+				expect(result.isError).toBe(false);
+				expect(result.json()).toEqual({
+					created: true,
+					item: "acme/api#12",
+					url: "https://github.com/acme/api/issues/12",
+					type: "PBI",
+					board: { board: "acme#4", added: false, error },
+				});
+				expect(operations("SetFieldValue")).toEqual([]);
+			},
+		);
+
+		it.each([
+			["acme/other", "acme/other is on no configured board"],
+			["initech/api", "initech/api is on no configured board"],
+		])(
+			"refuses %s, a repo no board serves, before anything is written",
+			async (repo, message) => {
+				const { calls } = creating();
+
+				const result = await create({ repo });
+
+				expect(result).toMatchObject({ isError: true, text: message });
+				expect(
+					calls.filter(
+						(entry) => entry.method !== "GET" || entry.operation !== undefined,
+					),
+				).toEqual([]);
+			},
+		);
+
+		it("refuses a body marked as another role's before anything is written", async () => {
+			const { restCalls, operations } = creating();
+
+			const result = await create({
+				body: "Text <!-- workbench-board:role=holmes -->",
+			});
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "lestrade: the body is already marked as written by the holmes role",
+			});
+			expect(restCalls("POST")).toEqual([]);
+			expect(operations(...issueWrites)).toEqual([]);
+		});
+
+		const unknown =
+			"GitHub gave no clear answer to creating the issue in acme/api, so it may or may not exist. Look for it in acme/api before you create it again.";
+
+		it.each([
+			[
+				"a 502",
+				{
+					status: 502,
+					body: { message: `Bad gateway at upstream-7 ${buildToken}` },
+				},
+			],
+			["a 500", { status: 500, body: { message: "Internal error 7f3a" } }],
+			[
+				"a 201 that names no issue",
+				{ status: 201, body: { html_url: "https://github.com/x" } },
+			],
+		])(
+			"never reports success, and shows no HTTP detail, after %s",
+			async (_case, reply: Reply) => {
+				const { operations } = creating({
+					rest: { [`POST ${issuesPath}`]: reply },
+				});
+
+				const result = await create();
+
+				expect(result).toMatchObject({ isError: true, text: unknown });
+				expect(operations(...issueWrites)).toEqual([]);
+				expectNoSecret(result.text);
+			},
+		);
+
+		it("never reports success when GitHub cannot be reached for the create", async () => {
+			const { operations } = creating({
+				rest: {
+					[`POST ${issuesPath}`]: () => Promise.reject(new Error("reset")),
+				},
+			});
+
+			const result = await create();
+
+			expect(result).toMatchObject({ isError: true, text: unknown });
+			expect(operations(...issueWrites)).toEqual([]);
+		});
+
+		it("passes on a refusal GitHub gives with a 4xx, as a known failure", async () => {
+			creating({
+				rest: {
+					[`POST ${issuesPath}`]: {
+						status: 410,
+						body: { message: "Issues are disabled for this repo" },
+					},
+				},
+			});
+
+			const result = await create();
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "POST /repos/acme/api/issues failed with 410: Issues are disabled for this repo",
+			});
+		});
+	});
+
+	describe("add_blocked_by", () => {
+		const issueNode = (repo: string, number: number) => ({
+			number,
+			repository: { nameWithOwner: repo },
+		});
+		const blockedReply = (
+			nodes: { number: number; repository: { nameWithOwner: string } }[],
+			totalCount = nodes.length,
+		): Reply => ({
+			status: 200,
+			body: {
+				data: {
+					repository: {
+						issue: { id: "I_blocked7", blockedBy: { totalCount, nodes } },
+					},
+				},
+			},
+		});
+		const idRoute =
+			(missing: number[]): Route =>
+			(entry) => {
+				const number = Number(entry.variables?.number);
+				return missing.includes(number)
+					? {
+							status: 200,
+							body: {
+								errors: [{ type: "NOT_FOUND", message: "Could not resolve." }],
+							},
+						}
+					: {
+							status: 200,
+							body: { data: { repository: { issue: { id: `I_${number}` } } } },
+						};
+			};
+		const blockedWritten: Route = (entry) =>
+			entry.variables?.blocking === "I_9"
+				? { status: 200, body: { errors: [{ message: "Blocker refused" }] } }
+				: written("addBlockedBy", "issue");
+
+		it("writes new blockers once each, keeps existing ones, and reports each number", async () => {
+			const { operations } = work({
+				graphql: {
+					BlockedBy: blockedReply([
+						issueNode("acme/api", 4),
+						issueNode("acme/web", 3),
+					]),
+					IssueId: idRoute([8]),
+					AddBlockedBy: blockedWritten,
+				},
+			});
+
+			const result = await call("add_blocked_by", {
+				item: "acme/api#7",
+				role: "lestrade",
+				blocked_by: [3, 4, 3, 7, 8, 9, 5],
+			});
+
+			expect(result.json()).toEqual({
+				ok: false,
+				item: "acme/api#7",
+				blocked_by_written: [3, 5],
+				skipped_existing: [4],
+				failed: [
+					{ number: 7, reason: "an issue cannot block itself" },
+					{ number: 8, reason: "acme/api has no issue #8" },
+					{ number: 9, reason: "GraphQL request failed: Blocker refused" },
+				],
+			});
+			expect(operations("BlockedBy", "IssueId", "AddBlockedBy")).toEqual([
+				["BlockedBy", { owner: "acme", name: "api", number: 7 }],
+				["IssueId", { owner: "acme", name: "api", number: 3 }],
+				["AddBlockedBy", { issue: "I_blocked7", blocking: "I_3" }],
+				["IssueId", { owner: "acme", name: "api", number: 8 }],
+				["IssueId", { owner: "acme", name: "api", number: 9 }],
+				["AddBlockedBy", { issue: "I_blocked7", blocking: "I_9" }],
+				["IssueId", { owner: "acme", name: "api", number: 5 }],
+				["AddBlockedBy", { issue: "I_blocked7", blocking: "I_5" }],
+			]);
+		});
+
+		it("is ok and writes nothing when every blocker already exists", async () => {
+			const { operations } = work({
+				graphql: { BlockedBy: blockedReply([issueNode("acme/api", 4)]) },
+			});
+
+			const result = await call("add_blocked_by", {
+				item: "acme/api#7",
+				role: "lestrade",
+				blocked_by: [4],
+			});
+
+			expect(result.json()).toEqual({
+				ok: true,
+				item: "acme/api#7",
+				blocked_by_written: [],
+				skipped_existing: [4],
+				failed: [],
+			});
+			expect(operations("IssueId", "AddBlockedBy")).toEqual([]);
+		});
+
+		it.each([
+			[
+				"GitHub finds no such issue",
+				{
+					status: 200,
+					body: {
+						errors: [{ type: "NOT_FOUND", message: "Could not resolve." }],
+					},
+				},
+				"acme/api has no issue #7, so no blocker was written",
+			],
+			[
+				"the answer has no issue",
+				{ status: 200, body: { data: { repository: { issue: null } } } },
+				"acme/api has no issue #7, so no blocker was written",
+			],
+			[
+				"its blockers are more than one answer lists",
+				blockedReply([issueNode("acme/api", 4)], 51),
+				"acme/api#7 has more blockers than one answer lists, so its existing blockers are unknown",
+			],
+		])(
+			"refuses the call when %s, and writes nothing",
+			async (_case, reply: Reply, message) => {
+				const { operations } = work({ graphql: { BlockedBy: reply } });
+
+				const result = await call("add_blocked_by", {
+					item: "acme/api#7",
+					role: "lestrade",
+					blocked_by: [3],
+				});
+
+				expect(result).toMatchObject({ isError: true, text: message });
+				expect(operations("IssueId", "AddBlockedBy")).toEqual([]);
+			},
+		);
+
+		it.each(readFailures)(
+			"refuses the call, not as a missing issue, when the blocked issue's read gets %s",
+			async (_case, route, message) => {
+				const { operations } = work({ graphql: { BlockedBy: route } });
+
+				const result = await call("add_blocked_by", {
+					item: "acme/api#7",
+					role: "lestrade",
+					blocked_by: [3],
+				});
+
+				expect(result).toMatchObject({ isError: true, text: message });
+				expect(result.text).not.toContain("has no issue");
+				expect(operations("IssueId", "AddBlockedBy")).toEqual([]);
+			},
+		);
+
+		it("reports a blocker whose read gets a 5xx as failed, and still writes the others", async () => {
+			const { operations } = work({
+				graphql: {
+					BlockedBy: blockedReply([]),
+					IssueId: (entry) =>
+						entry.variables?.number === 4
+							? {
+									status: 503,
+									body: { message: `Unavailable ${buildToken}` },
+								}
+							: idRoute([])(entry),
+					AddBlockedBy: written("addBlockedBy", "issue"),
+				},
+			});
+
+			const result = await call("add_blocked_by", {
+				item: "acme/api#7",
+				role: "lestrade",
+				blocked_by: [3, 4, 5],
+			});
+
+			expect(result.json()).toEqual({
+				ok: false,
+				item: "acme/api#7",
+				blocked_by_written: [3, 5],
+				skipped_existing: [],
+				failed: [
+					{
+						number: 4,
+						reason:
+							"POST /graphql failed with 503: GitHub's message was withheld because it looked like it held a secret",
+					},
+				],
+			});
+			expect(operations("AddBlockedBy")).toEqual([
+				["AddBlockedBy", { issue: "I_blocked7", blocking: "I_3" }],
+				["AddBlockedBy", { issue: "I_blocked7", blocking: "I_5" }],
+			]);
+			expectNoSecret(result.text);
+		});
+
+		it("refuses a repo no board serves before anything is read or written", async () => {
+			const { operations } = work();
+
+			const result = await call("add_blocked_by", {
+				item: "acme/other#7",
+				role: "lestrade",
+				blocked_by: [3],
+			});
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "acme/other is on no configured board",
+			});
+			expect(operations("BlockedBy", "IssueId", "AddBlockedBy")).toEqual([]);
+		});
+
+		it("refuses an empty list of numbers", async () => {
+			work();
+
+			const result = await call("add_blocked_by", {
+				item: "acme/api#7",
+				role: "lestrade",
+				blocked_by: [],
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toContain("name at least one issue number");
+		});
+	});
+
+	describe("close_as_duplicate", () => {
+		const issueState = (
+			number: number,
+			state: string,
+			stateReason: string | null,
+			events: { __typename: string; canonical?: unknown }[] = [],
+		): Reply => ({
+			status: 200,
+			body: {
+				data: {
+					repository: {
+						issue: {
+							id: `I_${number}`,
+							state,
+							stateReason,
+							timelineItems: { nodes: events },
+						},
+					},
+				},
+			},
+		});
+		const marked = (id: string) => ({
+			__typename: "MarkedAsDuplicateEvent",
+			canonical: { id },
+		});
+		const unmarked = { __typename: "UnmarkedAsDuplicateEvent" };
+		const notFound: Reply = {
+			status: 200,
+			body: { errors: [{ type: "NOT_FOUND", message: "Could not resolve." }] },
+		};
+		const states: Record<number, Reply> = {
+			2: issueState(2, "OPEN", null),
+			3: issueState(3, "CLOSED", "DUPLICATE", [marked("I_1")]),
+			4: notFound,
+			5: issueState(5, "OPEN", null),
+			6: issueState(6, "CLOSED", "DUPLICATE", [marked("I_99")]),
+			7: issueState(7, "CLOSED", "DUPLICATE", [marked("I_1"), unmarked]),
+			8: issueState(8, "CLOSED", "COMPLETED", [marked("I_1")]),
+		};
+		const canonicalRoute: Route = (entry) =>
+			entry.variables?.number === 1
+				? {
+						status: 200,
+						body: { data: { repository: { issue: { id: "I_1" } } } },
+					}
+				: notFound;
+
+		it("closes each duplicate linked to the canonical, skips existing links, and reports each number", async () => {
+			const { operations } = work({
+				graphql: {
+					IssueId: canonicalRoute,
+					DuplicateState: (entry) =>
+						states[Number(entry.variables?.number)] ?? notFound,
+					CloseAsDuplicate: (entry) =>
+						entry.variables?.issue === "I_5"
+							? {
+									status: 200,
+									body: { errors: [{ message: "Close refused" }] },
+								}
+							: written("closeIssue", "issue"),
+				},
+			});
+
+			const result = await call("close_as_duplicate", {
+				item: "acme/api#1",
+				role: "lestrade",
+				duplicates: [2, 3, 2, 1, 4, 5, 6, 7, 8],
+			});
+
+			expect(result.json()).toEqual({
+				ok: false,
+				item: "acme/api#1",
+				closed_as_duplicate: [2, 6, 7, 8],
+				skipped_existing: [3],
+				failed: [
+					{ number: 1, reason: "an issue cannot be a duplicate of itself" },
+					{ number: 4, reason: "acme/api has no issue #4" },
+					{ number: 5, reason: "GraphQL request failed: Close refused" },
+				],
+			});
+			expect(operations("IssueId", "CloseAsDuplicate")).toEqual([
+				["IssueId", { owner: "acme", name: "api", number: 1 }],
+				...[2, 5, 6, 7, 8].map((number) => [
+					"CloseAsDuplicate",
+					{ issue: `I_${number}`, canonical: "I_1" },
+				]),
+			]);
+			expect(
+				operations("DuplicateState").map(([, variables]) => variables?.number),
+			).toEqual([2, 3, 4, 5, 6, 7, 8]);
+		});
+
+		it("is ok and closes nothing when every duplicate is already linked", async () => {
+			const { operations } = work({
+				graphql: {
+					IssueId: canonicalRoute,
+					DuplicateState: states[3] as Reply,
+				},
+			});
+
+			const result = await call("close_as_duplicate", {
+				item: "acme/api#1",
+				role: "lestrade",
+				duplicates: [3],
+			});
+
+			expect(result.json()).toEqual({
+				ok: true,
+				item: "acme/api#1",
+				closed_as_duplicate: [],
+				skipped_existing: [3],
+				failed: [],
+			});
+			expect(operations("CloseAsDuplicate")).toEqual([]);
+		});
+
+		it.each([
+			["GitHub finds no such issue", notFound],
+			[
+				"the answer has no issue",
+				{ status: 200, body: { data: { repository: null } } },
+			],
+		])(
+			"refuses the call when %s for the canonical, and closes nothing",
+			async (_case, reply: Reply) => {
+				const { operations } = work({ graphql: { IssueId: reply } });
+
+				const result = await call("close_as_duplicate", {
+					item: "acme/api#1",
+					role: "lestrade",
+					duplicates: [2],
+				});
+
+				expect(result).toMatchObject({
+					isError: true,
+					text: "acme/api has no issue #1, so no issue was closed",
+				});
+				expect(operations("DuplicateState", "CloseAsDuplicate")).toEqual([]);
+			},
+		);
+
+		it.each(readFailures)(
+			"refuses the call, not as a missing issue, when the canonical's read gets %s",
+			async (_case, route, message) => {
+				const { operations } = work({ graphql: { IssueId: route } });
+
+				const result = await call("close_as_duplicate", {
+					item: "acme/api#1",
+					role: "lestrade",
+					duplicates: [2],
+				});
+
+				expect(result).toMatchObject({ isError: true, text: message });
+				expect(result.text).not.toContain("has no issue");
+				expect(operations("DuplicateState", "CloseAsDuplicate")).toEqual([]);
+			},
+		);
+
+		it("reports a duplicate whose read gets a 5xx as failed, and still closes the others", async () => {
+			const { operations } = work({
+				graphql: {
+					IssueId: canonicalRoute,
+					DuplicateState: (entry) =>
+						entry.variables?.number === 5
+							? { status: 500, body: { message: "Server error" } }
+							: (states[Number(entry.variables?.number)] ?? notFound),
+					CloseAsDuplicate: written("closeIssue", "issue"),
+				},
+			});
+
+			const result = await call("close_as_duplicate", {
+				item: "acme/api#1",
+				role: "lestrade",
+				duplicates: [2, 5, 6],
+			});
+
+			expect(result.json()).toEqual({
+				ok: false,
+				item: "acme/api#1",
+				closed_as_duplicate: [2, 6],
+				skipped_existing: [],
+				failed: [
+					{ number: 5, reason: "POST /graphql failed with 500: Server error" },
+				],
+			});
+			expect(operations("CloseAsDuplicate")).toEqual([
+				["CloseAsDuplicate", { issue: "I_2", canonical: "I_1" }],
+				["CloseAsDuplicate", { issue: "I_6", canonical: "I_1" }],
+			]);
+		});
+
+		it("refuses a repo no board serves before anything is read or written", async () => {
+			const { operations } = work();
+
+			const result = await call("close_as_duplicate", {
+				item: "initech/api#1",
+				role: "lestrade",
+				duplicates: [2],
+			});
+
+			expect(result).toMatchObject({
+				isError: true,
+				text: "initech/api is on no configured board",
+			});
+			expect(
+				operations("IssueId", "DuplicateState", "CloseAsDuplicate"),
+			).toEqual([]);
+		});
+	});
+
 	describe("credential errors", () => {
 		const unavailable = "the identity of the watson role is not available";
 
@@ -4346,10 +5100,13 @@ describe("comment, review and field tools", () => {
 				"submit_review",
 				{ decision: "approve", body: "Fine.", pull_request: 9 },
 			],
+			["create_issue", { repo: "acme/api", title: "A title", body: "A body." }],
+			["add_blocked_by", { blocked_by: [3] }],
+			["close_as_duplicate", { duplicates: [3] }],
 		])(
 			"%s says which role's identity is not available, never which variable",
 			async (tool, args) => {
-				work({
+				const { restCalls } = work({
 					env: {
 						CI: "true",
 						GITHUB_TOKEN: settingsToken,
@@ -4366,6 +5123,11 @@ describe("comment, review and field tools", () => {
 				expect(result.isError).toBe(true);
 				expect(result.text).toBe(unavailable);
 				expect(result.text).not.toContain("BUILD_TOKEN");
+				expect(
+					restCalls("POST").filter(
+						(entry) => entry.path === "/repos/acme/api/issues",
+					),
+				).toEqual([]);
 			},
 		);
 

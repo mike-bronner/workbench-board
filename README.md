@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, and sets and ticks acceptance criteria. It has no issue-creation, link or next-item tools yet.
+This release reads boards, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers and closes duplicates. It has no next-item tool yet.
 
 ## Run the server locally
 
@@ -128,6 +128,12 @@ An issue's acceptance criteria live in one managed comment, never in the issue b
 - `set_acceptance_criteria` takes the criteria as a Markdown checklist, without a heading. It writes `<!-- acceptance-criteria -->`, a blank line, `## Acceptance Criteria`, a blank line and the trimmed criteria, followed by the role's footer and marker. It updates the managed comment, or creates one when there is none. A criterion whose text was ticked before stays ticked, and changed wording starts unticked. It checks, in order, that every identity the roles name resolves, that the new criteria parse, that every page of comments lists, and that the existing managed comment parses. It answers `comment_action`, `created` or `updated`.
 - `tick_acceptance_criteria` ticks criteria by their exact text. Texts are trimmed and de-duplicated. It ticks every line that carries a named text, and changes only the box character, so the comment keeps its footer and its one role marker. It ticks nothing when the issue has no managed comment, when the comment cannot be parsed, or when any named text is missing, and the refusal names the missing texts. A text that is ticked on every line goes to `already_ticked`. When nothing is left to tick, it writes nothing. It answers `ticked`, `already_ticked` and `comment_action`, `updated` or `unchanged`.
 - A criterion is a GitHub task-list item: a `-`, `*` or `+` bullet or an ordered item, also inside a blockquote, at any indent, with a `[ ]`, `[x]` or `[X]` box. Lines inside a code fence are never criteria, and an item with no text is ignored. Two lines can carry the same text. A comment that is not well-formed text cannot be parsed.
+
+### Issues and links
+
+- `create_issue` creates an issue in `repo` as the role's identity, with a `title` and a `body`. The body ends with the role's footer and marker. The repository must be one that a board serves, and a repository on no board is refused before anything is written. The issue type is set to `type` by name in any case, or to PBI by default. An unknown type is skipped, and so is the type on a user-owned repository. Then the issue is added to the board that serves its repository, with no Status, so it counts as the board's first state. The type and board outcomes are reported in `type` and `board`, and never fail the create. When GitHub answers the create with a server error, or cannot be reached, or names no issue, the call fails and says only that the issue may or may not exist. Look for it before you create it again.
+- `add_blocked_by` marks the issue `item` as blocked by the issues `blocked_by`, by number in the same repository, with GitHub's native issue dependencies. Numbers are de-duplicated, and existing blockers stay. Each number lands in `blocked_by_written`, `skipped_existing` when it already blocks the issue, or `failed`, with a reason: the issue itself, a number with no issue, or a failed write. `ok` is true when nothing failed. The call is refused, and nothing is written, when the blocked issue cannot be resolved, or when it has more blockers than one answer lists.
+- `close_as_duplicate` closes the issues `duplicates`, by number in the same repository, with the reason duplicate, linked to the canonical issue `item`. Each number lands in `closed_as_duplicate`, `skipped_existing` when it is already closed as a duplicate of this canonical, or `failed`, with a reason: the canonical itself, a number with no issue, or a failed close. `ok` is true when nothing failed. The call is refused, and nothing is closed, when the canonical cannot be resolved.
 
 ## Identity rules
 

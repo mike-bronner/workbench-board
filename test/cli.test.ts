@@ -13,8 +13,11 @@ const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as {
 const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 
 const tools = [
+	"add_blocked_by",
 	"add_comment",
 	"claim_item",
+	"close_as_duplicate",
+	"create_issue",
 	"describe_board",
 	"get_item",
 	"list_items",

@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createBoardRegistry } from "./board/registry.js";
 import { createGitHubClient } from "./github/client.js";
 import { registerCriteriaTools } from "./tools/criteria.js";
+import { registerIssueTools } from "./tools/issues.js";
 import { registerReadTools } from "./tools/read.js";
 import { registerWriteTools } from "./tools/write.js";
 
@@ -20,5 +21,6 @@ export function createServer(): McpServer {
 	registerReadTools(server, context);
 	registerWriteTools(server, context);
 	registerCriteriaTools(server, context);
+	registerIssueTools(server, context);
 	return server;
 }

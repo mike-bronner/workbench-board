@@ -165,16 +165,27 @@ async function resolveOn(
 	return resolution.resolved;
 }
 
-export async function target(
+export async function actingOn(
 	{ client, registry }: ToolContext,
+	repository: string,
+	role: string,
+): Promise<{ board: Board; github: GitHubApi }> {
+	const board = await registry.boardFor(repository);
+	if (board === null) {
+		throw new BoardError(`${repository} is on no configured board`);
+	}
+	return {
+		board,
+		github: await client.forRole(board.settings, role, board.owner),
+	};
+}
+
+export async function target(
+	context: ToolContext,
 	input: { item: string; role: string },
 ): Promise<Target> {
 	const key = parseItemKey(input.item);
-	const board = await registry.boardFor(key.repo);
-	if (board === null) {
-		throw new BoardError(`${key.repo} is on no configured board`);
-	}
-	const github = await client.forRole(board.settings, input.role, board.owner);
+	const { board, github } = await actingOn(context, key.repo, input.role);
 	return {
 		board,
 		github,

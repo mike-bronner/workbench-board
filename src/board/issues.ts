@@ -1,7 +1,14 @@
 import { z } from "zod";
 import type { GitHubApi } from "../github/client.js";
+import { repo } from "../settings/schema.js";
 import { parsed } from "./items.js";
-import { type ItemKey, same } from "./model.js";
+import {
+	type Board,
+	BoardError,
+	boardLabel,
+	type ItemKey,
+	same,
+} from "./model.js";
 
 export interface IssueType {
 	id: string;
@@ -14,7 +21,7 @@ export interface IssueField {
 	options: { id: string; name: string }[];
 }
 
-const defaultIssueType = "PBI";
+export const defaultIssueType = "PBI";
 
 const priorityBuckets = [
 	{ min: 13, name: "Urgent" },
@@ -198,4 +205,78 @@ export async function applyIssuePriority(
 		option: option.id,
 	});
 	return option.name;
+}
+
+const projectQuery = `query ProjectId($owner: String!, $number: Int!) {
+	repositoryOwner(login: $owner) {
+		... on ProjectV2Owner { projectV2(number: $number) { id } }
+	}
+}`;
+
+const addItemMutation = `mutation AddProjectItem($project: ID!, $content: ID!) {
+	addProjectV2ItemById(input: { projectId: $project, contentId: $content }) {
+		item { id }
+	}
+}`;
+
+const projectAnswer = z.object({
+	repositoryOwner: z
+		.object({ projectV2: z.object({ id: z.string() }).nullish() })
+		.nullable(),
+});
+
+const addedAnswer = z.object({
+	addProjectV2ItemById: z.object({ item: z.object({ id: z.string() }) }),
+});
+
+const createdAnswer = z.object({
+	number: z.int().positive(),
+	html_url: z.string(),
+	node_id: z.string(),
+});
+
+export type CreatedIssue = z.output<typeof createdAnswer>;
+
+export async function createIssue(
+	github: GitHubApi,
+	repository: string,
+	title: string,
+	body: string,
+): Promise<CreatedIssue> {
+	if (!repo.safeParse(repository).success) {
+		throw new BoardError("the repository is not owner/name");
+	}
+	return parsed(
+		createdAnswer,
+		await github.rest("POST", `/repos/${repository}/issues`, { title, body }),
+		"created issue",
+	);
+}
+
+export async function addToBoard(
+	github: GitHubApi,
+	board: Board,
+	contentId: string,
+): Promise<string> {
+	const project = parsed(
+		projectAnswer,
+		await github.graphql(projectQuery, {
+			owner: board.owner,
+			number: board.number,
+		}),
+		"project",
+	).repositoryOwner?.projectV2;
+	if (project === null || project === undefined) {
+		throw new BoardError(
+			`GitHub finds no project ${boardLabel(board)} that ${github.identity} can read`,
+		);
+	}
+	return parsed(
+		addedAnswer,
+		await github.graphql(addItemMutation, {
+			project: project.id,
+			content: contentId,
+		}),
+		"added project item",
+	).addProjectV2ItemById.item.id;
 }
