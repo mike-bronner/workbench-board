@@ -20,6 +20,7 @@ import {
 	maxFlareIssues,
 	maxFlarePages,
 	maxIssuePages,
+	maxNamedErrors,
 } from "../src/action/flare.js";
 import { runAction } from "../src/action/run.js";
 
@@ -597,6 +598,10 @@ describe("the flare chore", () => {
 		expect(printed()).toContain(
 			"read 2 open errors first seen in the last 7 days, 0 already have an issue, and left 1 error unchecked, because acme/api has more issues and pull requests updated since then than the 1000 one run reads\n",
 		);
+		expect(printed()).toContain(
+			"flare: project 1001 for acme/api: unchecked errors, as project/error id: 1001/2\n",
+		);
+		expectNoSecret(calls);
 	});
 
 	it("reads Flare's pages until the lookback ends", async () => {
@@ -630,6 +635,15 @@ describe("the flare chore", () => {
 		expect(printed()).toContain(
 			"flare: opened 10 issues, and left 25 errors for the next run, which opens at most 10\n",
 		);
+		const named = Array.from(
+			{ length: maxNamedErrors },
+			(_, index) => `1001/${25 - index}`,
+		).join(", ");
+		expect(printed()).toContain(
+			`flare: project 1001 for acme/api: errors left for the next run, as project/error id: ${named}, and 5 more not listed\n`,
+		);
+		expect(printed()).not.toContain("1001/5,");
+		expectNoSecret(calls);
 	});
 
 	it(`stops at ${maxFlarePages} Flare pages and says so`, async () => {
@@ -656,8 +670,13 @@ describe("the flare chore", () => {
 			maxFlarePages,
 		);
 		expect(printed()).toContain(
-			"read 150 open errors first seen in the last 7 days, and stopped at 5 Flare pages, so later pages wait for the next run",
+			"read 150 open errors first seen in the last 7 days, and stopped at 5 Flare pages, 0 already have an issue\n",
 		);
+		expect(printed()).toContain(
+			"flare: project 1001 for acme/api: this run did not read the errors past its 5 Flare pages, so it cannot name them. Each run reads the newest pages again, so an open error past them, first seen before 2026-12-01T11:55:00.000Z, is read again only once newer errors close, and gets no issue if by then it was first seen more than 7 days ago\n",
+		);
+		expect(printed()).not.toContain("wait for the next run");
+		expectNoSecret(calls);
 	});
 
 	it("stops reading Flare at the first page that reaches past the lookback", async () => {
@@ -692,6 +711,9 @@ describe("the flare chore", () => {
 		expect(posts()).toHaveLength(maxFlareIssues);
 		expect(printed()).toContain(
 			"flare: opened 10 issues, and left 2 errors for the next run, which opens at most 10\n",
+		);
+		expect(printed()).toContain(
+			"flare: project 1001 for acme/api: errors left for the next run, as project/error id: 1001/2, 1001/1\n",
 		);
 	});
 

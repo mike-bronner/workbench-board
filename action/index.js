@@ -13088,26 +13088,26 @@ const listPage = object({ repositoryOwner: object({ projectV2: object({ items: o
 	}),
 	nodes: array(listNode)
 }) }).nullable().optional() }).nullable() });
-const named$1 = object({ field: object({ name: string() }) });
+const named$2 = object({ field: object({ name: string() }) });
 const fieldValue = discriminatedUnion("__typename", [
-	named$1.extend({
+	named$2.extend({
 		__typename: literal("ProjectV2ItemFieldTextValue"),
 		text: string().nullable()
 	}),
-	named$1.extend({
+	named$2.extend({
 		__typename: literal("ProjectV2ItemFieldNumberValue"),
 		number: number().nullable()
 	}),
-	named$1.extend({
+	named$2.extend({
 		__typename: literal("ProjectV2ItemFieldDateValue"),
 		date: string().nullable()
 	}),
-	named$1.extend({
+	named$2.extend({
 		__typename: literal("ProjectV2ItemFieldSingleSelectValue"),
 		name: string(),
 		optionId: string()
 	}),
-	named$1.extend({
+	named$2.extend({
 		__typename: literal("ProjectV2ItemFieldIterationValue"),
 		title: string(),
 		iterationId: string(),
@@ -13343,14 +13343,14 @@ const setTypeMutation = `mutation SetIssueType($issue: ID!, $type: ID!) {
 		issue { id }
 	}
 }`;
-const named = object({
+const named$1 = object({
 	id: string(),
 	name: string()
 });
-const typesAnswer = object({ repository: object({ issueTypes: object({ nodes: array(named) }) }) });
+const typesAnswer = object({ repository: object({ issueTypes: object({ nodes: array(named$1) }) }) });
 object({ repository: object({ issueFields: object({ nodes: array(object({ __typename: string() }).loose()) }) }) });
-named.extend({ options: array(named) });
-const currentTypeAnswer = object({ node: object({ issueType: named.nullable() }) });
+named$1.extend({ options: array(named$1) });
+const currentTypeAnswer = object({ node: object({ issueType: named$1.nullable() }) });
 const issueWritten = (key) => object({ [key]: object({ issue: object({ id: string() }) }) });
 async function issueTypes(github, key) {
 	return parsed(typesAnswer, await github.graphql(typesQuery, {
@@ -13940,6 +13940,14 @@ function shown(text, token, what) {
 	return inert(text);
 }
 const isoTime = (text) => new Date(text).toISOString();
+function named(project, ids) {
+	const listed = ids.slice(0, 20).map((id) => `${project}/${id}`);
+	const rest = ids.length - listed.length;
+	return `${listed.join(", ")}${rest > 0 ? `, and ${rest} more not listed` : ""}`;
+}
+function pageBoundNote(oldest) {
+	return `this run did not read the errors past its 5 Flare pages, so it cannot name them. Each run reads the newest pages again, so an open error past them, first seen before ${isoTime(oldest.first_seen_at)}, is read again only once newer errors close, and gets no issue if by then it was first seen more than 7 days ago`;
+}
 function fenced(text) {
 	const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map(([run]) => run.length));
 	const fence = "`".repeat(Math.max(3, longest + 1));
@@ -13995,7 +14003,7 @@ const flareChore = async (run) => {
 			if (board === void 0) throw new BoardError(`no board serves ${repository}`);
 			const start = Date.now() - 7 * day;
 			const { errors, cut } = await recentErrors(token, project, start);
-			const read = `read ${plural(errors.length, "open error")} first seen in the last 7 days${cut ? `, and stopped at 5 Flare pages, so later pages wait for the next run` : ""}`;
+			const read = `read ${plural(errors.length, "open error")} first seen in the last 7 days${cut ? `, and stopped at 5 Flare pages` : ""}`;
 			if (errors.length === 0) {
 				run.log(`${label}: ${read}`);
 				continue;
@@ -14004,11 +14012,15 @@ const flareChore = async (run) => {
 			const { marked, reachedFrom } = await markedErrors(github, repository, start - day);
 			const checked = errors.filter((entry) => reachedFrom === null || firstSeen(entry) - clockMargin >= reachedFrom);
 			const fresh = checked.filter((entry) => !marked.has(`${project}/${entry.id}`)).reverse();
-			const unchecked = errors.length - checked.length;
-			run.log(`${label}: ${read}, ${plural(checked.length - fresh.length, "already has", "already have")} an issue${unchecked > 0 ? `, and left ${plural(unchecked, "error")} unchecked, because ${repository} has more issues and pull requests updated since then than the 1000 one run reads` : ""}`);
+			const unchecked = errors.filter((entry) => !checked.includes(entry)).map((entry) => entry.id);
+			run.log(`${label}: ${read}, ${plural(checked.length - fresh.length, "already has", "already have")} an issue${unchecked.length > 0 ? `, and left ${plural(unchecked.length, "error")} unchecked, because ${repository} has more issues and pull requests updated since then than the 1000 one run reads` : ""}`);
+			const oldest = cut ? errors.at(-1) : void 0;
+			if (oldest !== void 0) run.log(`${label}: ${pageBoundNote(oldest)}`);
+			if (unchecked.length > 0) run.log(`${label}: unchecked errors, as project/error id: ${named(project, unchecked)}`);
+			const leftHere = [];
 			for (const entry of fresh) {
 				if (opened >= 10) {
-					left++;
+					leftHere.push(entry.id);
 					continue;
 				}
 				const link = occurrenceLink(entry);
@@ -14029,6 +14041,10 @@ const flareChore = async (run) => {
 					ok = false;
 					run.log(`${label}: no issue was opened for error ${entry.id}: ${reason(error)}`);
 				}
+			}
+			if (leftHere.length > 0) {
+				left += leftHere.length;
+				run.log(`${label}: errors left for the next run, as project/error id: ${named(project, leftHere)}`);
 			}
 		} catch (error) {
 			ok = false;

@@ -16,6 +16,7 @@ export const maxFlareIssues = 10;
 export const maxFlarePages = 5;
 export const maxIssuePages = 10;
 export const lookbackDays = 7;
+export const maxNamedErrors = 20;
 const issuePageSize = 100;
 const day = 24 * 60 * 60_000;
 const clockMargin = 60 * 60_000;
@@ -100,6 +101,16 @@ function shown(text: string, token: string, what: string): string {
 
 const isoTime = (text: string) => new Date(text).toISOString();
 
+function named(project: string, ids: number[]): string {
+	const listed = ids.slice(0, maxNamedErrors).map((id) => `${project}/${id}`);
+	const rest = ids.length - listed.length;
+	return `${listed.join(", ")}${rest > 0 ? `, and ${rest} more not listed` : ""}`;
+}
+
+function pageBoundNote(oldest: FlareErrorEntry): string {
+	return `this run did not read the errors past its ${maxFlarePages} Flare pages, so it cannot name them. Each run reads the newest pages again, so an open error past them, first seen before ${isoTime(oldest.first_seen_at)}, is read again only once newer errors close, and gets no issue if by then it was first seen more than ${lookbackDays} days ago`;
+}
+
 function fenced(text: string): string {
 	const longest = Math.max(
 		0,
@@ -172,9 +183,7 @@ export const flareChore: Chore = async (run) => {
 			const start = Date.now() - lookbackDays * day;
 			const { errors, cut } = await recentErrors(token, project, start);
 			const read = `read ${plural(errors.length, "open error")} first seen in the last ${lookbackDays} days${
-				cut
-					? `, and stopped at ${maxFlarePages} Flare pages, so later pages wait for the next run`
-					: ""
+				cut ? `, and stopped at ${maxFlarePages} Flare pages` : ""
 			}`;
 			if (errors.length === 0) {
 				run.log(`${label}: ${read}`);
@@ -193,17 +202,29 @@ export const flareChore: Chore = async (run) => {
 			const fresh = checked
 				.filter((entry) => !marked.has(`${project}/${entry.id}`))
 				.reverse();
-			const unchecked = errors.length - checked.length;
+			const unchecked = errors
+				.filter((entry) => !checked.includes(entry))
+				.map((entry) => entry.id);
 			run.log(
 				`${label}: ${read}, ${plural(checked.length - fresh.length, "already has", "already have")} an issue${
-					unchecked > 0
-						? `, and left ${plural(unchecked, "error")} unchecked, because ${repository} has more issues and pull requests updated since then than the ${maxIssuePages * issuePageSize} one run reads`
+					unchecked.length > 0
+						? `, and left ${plural(unchecked.length, "error")} unchecked, because ${repository} has more issues and pull requests updated since then than the ${maxIssuePages * issuePageSize} one run reads`
 						: ""
 				}`,
 			);
+			const oldest = cut ? errors.at(-1) : undefined;
+			if (oldest !== undefined) {
+				run.log(`${label}: ${pageBoundNote(oldest)}`);
+			}
+			if (unchecked.length > 0) {
+				run.log(
+					`${label}: unchecked errors, as project/error id: ${named(project, unchecked)}`,
+				);
+			}
+			const leftHere: number[] = [];
 			for (const entry of fresh) {
 				if (opened >= maxFlareIssues) {
-					left++;
+					leftHere.push(entry.id);
 					continue;
 				}
 				const link = occurrenceLink(entry);
@@ -234,6 +255,12 @@ export const flareChore: Chore = async (run) => {
 						`${label}: no issue was opened for error ${entry.id}: ${reason(error)}`,
 					);
 				}
+			}
+			if (leftHere.length > 0) {
+				left += leftHere.length;
+				run.log(
+					`${label}: errors left for the next run, as project/error id: ${named(project, leftHere)}`,
+				);
 			}
 		} catch (error) {
 			ok = false;
