@@ -253,10 +253,9 @@ export async function createIssue(
 	);
 }
 
-export async function addToBoard(
+export async function projectIdOf(
 	github: GitHubApi,
 	board: Board,
-	contentId: string,
 ): Promise<string> {
 	const project = parsed(
 		projectAnswer,
@@ -271,10 +270,18 @@ export async function addToBoard(
 			`GitHub finds no project ${boardLabel(board)} that ${github.identity} can read`,
 		);
 	}
+	return project.id;
+}
+
+export async function addToBoard(
+	github: GitHubApi,
+	board: Board,
+	contentId: string,
+): Promise<string> {
 	return parsed(
 		addedAnswer,
 		await github.graphql(addItemMutation, {
-			project: project.id,
+			project: await projectIdOf(github, board),
 			content: contentId,
 		}),
 		"added project item",

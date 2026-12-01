@@ -15,6 +15,7 @@ const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 const tools = [
 	"add_blocked_by",
 	"add_comment",
+	"check_setup",
 	"claim_item",
 	"close_as_duplicate",
 	"create_issue",
@@ -25,6 +26,7 @@ const tools = [
 	"next_items",
 	"release_item",
 	"set_acceptance_criteria",
+	"setup_board",
 	"submit_review",
 	"tick_acceptance_criteria",
 	"update_fields",

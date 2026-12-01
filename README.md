@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers and closes duplicates.
+This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, and checks and repairs a configured board.
 
 ## Run the server locally
 
@@ -100,13 +100,13 @@ A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anythi
 - A token identity reads its environment variable in CI. On a local run it asks `gh auth token` for the login it names, or for gh's active login when it names none.
 - An App identity reads its private key from its environment variable in CI, and from its Keychain entry on a local run. It signs a short-lived JWT, looks up the App's installation once for each board owner, and reuses each installation token until five minutes before it expires. When GitHub answers a new installation token request with 404, as after the App was uninstalled, the server forgets that installation and looks it up again on the next call.
 - A role acts as its own identity. Where its App is not installed, and on a user-owned board, it acts as its fallback token identity.
-- A tool error about a missing or unusable credential says only which role's identity is not available. It never names the environment variable, Keychain entry or gh login that the identity reads, so a settings file cannot use the server to probe which of them are set. The settings reader's error says only that its credentials are not available.
+- A tool error about a missing or unusable credential says only which role's identity is not available. It never names the environment variable, Keychain entry or gh login that the identity reads, so a settings file cannot use the server to probe which of them are set. The settings reader's error, and the setup login's, says only that its credentials are not available.
 
 ## Tools
 
 **An item with no Status is in the first state.** An item whose Status is empty counts as the first logical state in its board's `statuses` map, in the order the settings file lists them. In the settings example above, that is `triage`. This holds for `get_item`, for `list_items` by state or lane, for `next_items`, and for `move_item`. An item whose Status is set but maps to no logical state has no logical state.
 
-Every tool takes a `role`, and acts as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
+Every tool but the two setup tools takes a `role`, and acts as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
 
 - `get_item` returns the item, its board field values, the board's field catalog, the owner's issue types in `issue_types` and the repository's single-select issue fields in `issue_fields`. Both issue catalogs are `null` on a user-owned repository. When GitHub cannot list one, it is `null` and an `issue_types_error` or `issue_fields_error` says why. A repository on no configured board, or an item that is not on its board, is a normal answer with `found: false` and a `reason`. With `blockers: true` it adds the issues that block the item. `has_open_blockers` is `null` when it is not known, and `null` means do not proceed.
 - `list_items` lists items across every loaded board. Select them by logical `states`, or by a role's `lane`: the states its transitions start from. Each board's own Status columns are used. Filter by `status` columns (`null` for no status) and by `labels` (any of them), and set `limit` (1 to 100, 25 by default), `order` (`newest` or `oldest`) and `owner`. When no board is loaded yet, it says so and asks for an `owner` or `WORKBENCH_BOARD_OWNERS`, and it names any owner whose settings did not load.
@@ -146,6 +146,35 @@ An issue's acceptance criteria live in one managed comment, never in the issue b
 5. Each state ranks by its distance from the end of the role's lane on the item's own board. The lane's states are taken in that board's `statuses` order, so the furthest state the role works ranks first on every board, and work already started resumes before new work. States at the same distance on different boards tie, even when one board's lane is shorter. Then the highest priority comes first, with no priority last. Then the oldest comes first. The candidates at one distance are read before those at the next, and the reads stop once `limit` items are found.
 
 Each item carries its `priority`, `blocked_by`, `has_open_blockers` and `claim`: `null`, or its `by`, `at` and whether it is `stale`.
+
+### Setup
+
+`check_setup` and `setup_board` check and repair the boards of settings that already exist. Creating fields, Status options and issue types needs board and organization admin rights that a role's App may lack. So these two tools take no `role`. They act as the person who runs them, through gh: gh's active login, or the gh login named in `login`. With no `login` named, gh gives the token in `GH_TOKEN` or `GITHUB_TOKEN` before its stored active login, when either is set in the shell that starts the server. Setup then acts as that token. They read the settings the same way as the other tools. In CI they refuse before they read or call anything, because a CI run has no person's gh login. An error about a missing or unusable gh token says only that the credentials of the setup login are not available.
+
+A board needs these, and the tools match them as the other tools do:
+
+- A single-select field named `Status`, with an option for every column in the board's `statuses` map, in any case.
+- The claim fields `claims.byField` and `claims.atField` as text fields, by their exact names.
+- A number field named exactly `Priority`, which `next_items` ranks by and `update_fields` maps to the WSJF bucket.
+- On an organization, the issue type PBI, in any case. A user account has no issue types, so both tools skip them there and say why.
+- No label. No tool reads or writes a label, so none is required.
+
+`check_setup` checks the loaded boards, or the boards of one `owner`, and changes nothing. For each board it reports `needs_setup`, the `missing` Status field, Status columns and fields, the `conflicts`, the `issue_type` state (`present`, `missing`, `disabled` or `skipped`), and each role. A conflict is a field with the right name but the wrong type, a field whose name differs only in case, or an owner type that GitHub does not confirm. A conflict is also a claim field named `Status` or `Priority` in any case, and two claim fields whose names match in any case. For each role it reports whether its identity resolves, whether that identity can read the board, and in `app_installed` whether its App is installed on the owner. `app_installed` is `null` with an `app_note` for a token identity and on a user-owned board, where a role acts as its fallback. A role that does not resolve is reported only as not available, so the answer never names an environment variable, Keychain entry or gh login.
+
+`setup_board` sets up every board of one `owner`. It reads every board first. When any board has a conflict, it refuses and changes nothing, and the refusal names each conflict. Otherwise it:
+
+- Adds the missing Status columns. GitHub replaces the whole option list on an update, so it sends back every existing option with its id, name, color and description, in its order, and adds the new ones after them in gray. It checks that GitHub's answer still lists every existing option and every new one.
+- Creates a missing Status field with every column, and the missing claim and Priority fields with their types.
+- Creates the issue type PBI on an organization that lacks it. A disabled PBI is left as it is, and the answer says to enable it.
+
+It never renames, reorders, retypes or deletes an existing field, option or issue type. Each change succeeds or fails on its own, in `added` and `failed`, and `ok` is false when any failed. `changed` tells whether anything was added. `issue_type.result` is `not_read` when the issue types could not be read, and `failed` when the create did not succeed. `message` says which of these happened:
+
+- Setup added what was missing.
+- Nothing was missing, so nothing changed. A second run says this.
+- Some changes applied and some did not.
+- No change applied.
+- A read did not succeed before any change.
+- GitHub took a change, but its answer does not confirm it, so it may have applied in part. This covers a Status update whose answer does not list every option, and any write whose answer cannot be used. Run `check_setup` to see the board as it is now.
 
 ## Identity rules
 

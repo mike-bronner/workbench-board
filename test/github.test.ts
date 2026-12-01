@@ -409,6 +409,16 @@ describe("a token identity", () => {
 });
 
 describe("an App identity", () => {
+	it("refuses to look up an App installation for a token identity, without a call", async () => {
+		const { calls, runs } = fake();
+
+		await expect(
+			createGitHubClient().appInstalled(settings, "build-token", "acme"),
+		).rejects.toThrow(new GitHubError("build-token is not an App identity"));
+		expect(calls).toEqual([]);
+		expect(runs).toEqual([]);
+	});
+
 	it("mints an installation token from a Keychain key on a local run", async () => {
 		const token = installationToken("acme");
 		const { calls, runs } = fake({
