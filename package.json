@@ -20,6 +20,7 @@
 	"scripts": {
 		"prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
 		"build": "tsc -p tsconfig.build.json",
+		"build:action": "rolldown src/action/index.ts --platform node --format esm --file action/index.js",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "biome check .",
 		"pretest": "npm run build",
@@ -37,6 +38,7 @@
 		"@biomejs/biome": "2.6.9",
 		"@modelcontextprotocol/client": "2.4.0",
 		"@types/node": "24.19.4",
+		"rolldown": "1.3.4",
 		"typescript": "7.0.2",
 		"vitest": "5.1.2"
 	}

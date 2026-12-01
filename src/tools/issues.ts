@@ -15,6 +15,7 @@ import {
 	issueId,
 } from "../board/links.js";
 import {
+	type Board,
 	BoardError,
 	boardLabel,
 	type ItemKey,
@@ -113,11 +114,17 @@ async function outcome(work: () => Promise<string>): Promise<string> {
 	}
 }
 
-async function createIssueTool(
-	context: ToolContext,
-	input: z.output<typeof createInput>,
+export async function openOnBoard(
+	board: Board,
+	github: GitHubApi,
+	input: {
+		role: string;
+		repo: string;
+		title: string;
+		body: string;
+		type?: string;
+	},
 ) {
-	const { board, github } = await actingOn(context, input.repo, input.role);
 	const marked = markBody(input.role, input.body);
 	const issue = await created(github, input.repo, input.title, marked);
 	const key = parseItemKey(itemKey(input.repo, issue.number));
@@ -148,6 +155,14 @@ async function createIssueTool(
 		type,
 		board: { board: boardLabel(board), ...added },
 	};
+}
+
+async function createIssueTool(
+	context: ToolContext,
+	input: z.output<typeof createInput>,
+) {
+	const { board, github } = await actingOn(context, input.repo, input.role);
+	return openOnBoard(board, github, input);
 }
 
 function sameRepo(key: ItemKey, number: number): ItemKey {

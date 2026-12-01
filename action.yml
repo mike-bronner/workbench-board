@@ -1,0 +1,16 @@
+name: workbench-board chores
+description: Run a team's scheduled board chores. Open an issue for each new Flare error, add new issues to their board, and clear stale claims.
+inputs:
+  owner:
+    description: The GitHub login whose .github repository holds the board settings.
+    required: true
+  chores:
+    description: The chores to run, separated by commas or spaces. All of flare, board and claims by default.
+    required: false
+    default: flare, board, claims
+  flare-token:
+    description: A Flare personal access token with the read scope. Pass it from an Actions secret.
+    required: false
+runs:
+  using: node24
+  main: action/index.js

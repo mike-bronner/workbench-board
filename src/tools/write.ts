@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { clearClaim, settleMs } from "../board/claims.js";
 import {
 	clearable,
 	clearFieldValue,
@@ -35,8 +36,6 @@ import type { GitHubApi } from "../github/client.js";
 import { GitHubError } from "../github/http.js";
 import type { ToolContext } from "./read.js";
 import { answer, safeMessage } from "./respond.js";
-
-const settleMs = 3_000;
 
 const name = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, {
 	error: "use lowercase letters, digits and hyphens, starting with a letter",
@@ -284,7 +283,7 @@ async function releaseItem(
 	const { board, github, resolved: placed } = await target(context, input);
 	const catalog = await fieldCatalog(github, placed.projectId);
 	const resolved = await resolveOn(github, board, input.item);
-	const { byField, atField, staleAfterMinutes } = board.settings.claims;
+	const { staleAfterMinutes } = board.settings.claims;
 	const current = claimOn(board, resolved);
 	const age = Date.now() - Date.parse(current?.claimed_at ?? "");
 	if (
@@ -312,18 +311,7 @@ async function releaseItem(
 					: `${input.item} is claimed by ${holderOf(current)}, not by the claim ${input.claim}, so the claim was left in place`,
 		};
 	}
-	const held = [byField, atField].filter(
-		(field) => textValue(resolved, field) !== null,
-	);
-	if (held.length > 0) {
-		for (const field of held) {
-			await clearFieldValue(
-				github,
-				resolved,
-				fieldNamed(catalog, field, "TEXT"),
-			);
-		}
-	}
+	await clearClaim(github, board, resolved, catalog);
 	return {
 		released: true,
 		item: input.item,

@@ -23,4 +23,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run build:action
+      - name: Check that the committed action bundle matches the source
+        run: git diff --exit-code -- action && test -z "$(git status --porcelain -- action)"
       - run: npm test

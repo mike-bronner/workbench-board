@@ -273,17 +273,25 @@ export async function projectIdOf(
 	return project.id;
 }
 
-export async function addToBoard(
+export async function addToProject(
 	github: GitHubApi,
-	board: Board,
+	projectId: string,
 	contentId: string,
 ): Promise<string> {
 	return parsed(
 		addedAnswer,
 		await github.graphql(addItemMutation, {
-			project: await projectIdOf(github, board),
+			project: projectId,
 			content: contentId,
 		}),
 		"added project item",
 	).addProjectV2ItemById.item.id;
+}
+
+export async function addToBoard(
+	github: GitHubApi,
+	board: Board,
+	contentId: string,
+): Promise<string> {
+	return addToProject(github, await projectIdOf(github, board), contentId);
 }

@@ -1,6 +1,6 @@
 # workbench-board
 
-workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
+workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy. The same repository is a GitHub Action, `mike-bronner/workbench-board@v1`, that runs a team's board chores on a schedule.
 
 This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, proposes a settings file for a new board and opens a pull request that adds it, and creates a team's build and review GitHub Apps.
 
@@ -81,8 +81,8 @@ claims:
   atField: Claimed at # the default
   staleAfterMinutes: 240
 
-flare: # Flare project: repository
-  Acme API: acme/api
+flare: # Flare project id: repository
+  "12345": acme/api
 ```
 
 Rules the loader enforces:
@@ -260,6 +260,53 @@ The tools need them as follows:
 - Every comment and review ends with a short footer that names the role, and one hidden marker, `<!-- workbench-board:role=<role> -->`. A body that already carries the role's own marker keeps one marker. A body that claims another role is refused.
 - GitHub lets no author approve or request changes on their own pull request. A review whose acting login is the pull request's author is refused before anything is written. A comment by the author goes through.
 
+## Run the chores as a GitHub Action
+
+The Action runs three chores for one owner's boards. It reads that owner's settings and acts as the settings' triage role, the first role of kind `triage`. Node is already on every GitHub-hosted runner, and the repository holds the built Action in `action/index.js`, so a run installs nothing.
+
+- `flare` opens one issue for each new open Flare error. For each Flare project in the settings' `flare` map, named by its numeric id, it reads the open errors first seen in the last 7 days, newest first, across Flare's pages. An open error first seen before those 7 days gets no issue, so turning the chore on opens no issues for old errors. The chore opens an issue for an error only when no issue in the mapped repository holds the error's hidden marker, `<!-- workbench-board:flare=<project>/<error id> -->`. It looks on GitHub, in every state, at the issues updated since a day before those 7 days, and skips pull requests, so a rerun opens no second issue for the same error. An issue that was transferred out of the repository, deleted, or edited so that it lost its marker no longer counts, and its error can get a second issue. The issue goes to the mapped repository as the triage role, gets the issue type PBI as `create_issue` sets it, and goes onto the board that serves the repository. Its body holds the error's class and message, its first and last seen times, its count, and the link to its latest occurrence on Flare. An error whose link is not on `flareapp.io` gets no issue, and the chore names it and goes on without failing the run. A message that looks like a secret is withheld from the issue.
+- `board` adds a repository's open issues to its board when they are not on it yet. It reads each board's own repositories only, so an issue is added only to the board whose settings list its repository. It reads the open issues of each repository newest first, up to 500, and says when a repository has more.
+- `claims` clears claims older than the settings' `staleAfterMinutes`. It reads each board's claims, then reads each stale item again right before it clears it. It clears the item only when both claim fields still hold what it first read, so a claim another run took over in the meantime is left in place. It clears the claim fields as `release_item` does. A claim whose time cannot be read is never cleared. Before it clears each field, it checks the time since that second read. Once that time is longer than the 3-second settle window of `claim_item`, it clears nothing more on the item and says so, because a run may have claimed the item in that time.
+
+Each run is bounded. For each Flare project, it reads at most 5 pages of 30 errors, and at most 1,000 issues and pull requests for the marker check. It opens at most 10 Flare issues. It reads at most 500 open issues for each repository, and adds at most 50 issues to boards. It reads at most 5,000 items on each board, as `list_items` does, and clears at most 20 claims. The run says by count what a bound left. When the marker check stops at its bound, an error first seen before the oldest issue it read is left unchecked, and gets no issue in that run. Each chore prints a line for each repository, project or item it acted on, and a total. A chore that fails fails the run, after every chosen chore has run.
+
+Inputs:
+
+- `owner` is the GitHub login whose `.github` repository holds the settings.
+- `chores` names the chores to run, separated by commas or spaces. It runs all three by default.
+- `flare-token` is a Flare personal access token with the read scope. When the settings map a Flare project, the `flare` chore fails without it.
+
+The settings name each identity's environment variable, and the workflow sets each one from an Actions secret. The settings reader reads `GITHUB_TOKEN`. No output names a secret, or the environment variable or input that holds one. Flare's own error messages are never shown, only its status code.
+
+An example workflow for the owner `acme`, kept in `acme/.github`, so that the run's own token can read the settings. Its triage role acts as the `build-app` identity, with the `build-token` fallback:
+
+```yaml
+name: Board chores
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chores:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mike-bronner/workbench-board@v1
+        with:
+          owner: acme
+          flare-token: ${{ secrets.FLARE_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILD_APP_KEY: ${{ secrets.BUILD_APP_KEY }}
+          BUILD_TOKEN: ${{ secrets.BUILD_TOKEN }}
+```
+
+To run the chores at different times, give each its own job or workflow, and name its chores, such as `chores: claims`.
+
 ## Develop
 
 ```sh
@@ -268,6 +315,8 @@ npm run typecheck
 npm run lint
 npm test
 ```
+
+The Action runs the bundle in `action/index.js`, which the repository commits. After you change the source, rebuild it with `npm run build:action` and commit it with the change. CI rebuilds it and fails when the committed bundle differs. The npm package holds only `dist`, so it leaves the bundle out.
 
 `npm test` builds the server first, then starts the built CLI and talks to it over stdio. The tests cannot run gh, read the Keychain or reach the network: `test/setup.ts` points `PATH` nowhere and makes `fetch` fail, so a test that forgets a fake fails instead of using your credentials.
 
