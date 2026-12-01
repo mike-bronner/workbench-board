@@ -1507,7 +1507,7 @@ describe("the committed action bundle", () => {
 		}
 	});
 
-	it("is a file the npm package leaves out", () => {
+	it("is a file the installed package leaves out", () => {
 		const pkg = JSON.parse(
 			readFileSync(fileURLToPath(new URL("package.json", root)), "utf8"),
 		) as { files: string[] };

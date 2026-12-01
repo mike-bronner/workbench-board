@@ -6,19 +6,26 @@ This release reads boards, picks the next items a role should work, claims and r
 
 ## Run the server locally
 
-You need Node.js 22 or later.
+You need Node.js 22 or later and git.
+
+workbench-board is not on npm. npx runs it straight from this repository, at a pinned ref. In each command below, replace `<tag>` with a release tag or a full commit SHA.
 
 Add the server to an MCP client, such as Claude Code:
 
 ```sh
-claude mcp add workbench-board -- npx -y workbench-board
+claude mcp add workbench-board -- npx -y github:mike-bronner/workbench-board#<tag>
 ```
 
 Or start it by hand. It reads MCP messages on stdin and writes them on stdout:
 
 ```sh
-npx -y workbench-board
+npx -y github:mike-bronner/workbench-board#<tag>
 ```
+
+- **First start:** npx clones the repository at the ref and compiles the server from source. This takes some seconds. npx caches the result, so later starts with the same ref are fast.
+- **Why the ref is pinned:** npx runs the code that the ref names, as you, with your gh login and your Keychain. A branch such as `main` can run different code on the next start. A tag changes only when someone moves it, and a full commit SHA never changes.
+- **Releases** are git tags, each with a GitHub release: https://github.com/mike-bronner/workbench-board/releases. To update, change the ref and restart the client.
+- **Never run the bare name from npm.** This project publishes no npm package, so a package named `workbench-board` on npm, if one appears, is not this project.
 
 To run it from a clone of this repository instead:
 
@@ -215,8 +222,8 @@ It never writes the default branch, never merges, and never creates a repository
 Each team creates its own two Apps on its organization. No App is public, and no two Apps share a key. Run `init` once for each App, on a Mac, as a person who can create Apps on the organization:
 
 ```sh
-npx workbench-board init build --org acme --secret-org-repos api,web
-npx workbench-board init review --org acme --secret-repos api
+npx -y github:mike-bronner/workbench-board#<tag> init build --org acme --secret-org-repos api,web
+npx -y github:mike-bronner/workbench-board#<tag> init review --org acme --secret-repos api
 ```
 
 - `build` creates the App that lestrade and watson act as. `review` creates the App that holmes acts as.
@@ -327,7 +334,7 @@ npm run lint
 npm test
 ```
 
-The Action runs the bundle in `action/index.js`, which the repository commits. After you change the source, rebuild it with `npm run build:action` and commit it with the change. CI rebuilds it and fails when the committed bundle differs. The npm package holds only `dist`, so it leaves the bundle out.
+The Action runs the bundle in `action/index.js`, which the repository commits. After you change the source, rebuild it with `npm run build:action` and commit it with the change. CI rebuilds it and fails when the committed bundle differs. The package that npx installs holds only `dist`, so it leaves the bundle out. `package.json` is marked private, so `npm publish` refuses it.
 
 `npm test` builds the server first, then starts the built CLI and talks to it over stdio. The tests cannot run gh, read the Keychain or reach the network: `test/setup.ts` points `PATH` nowhere and makes `fetch` fail, so a test that forgets a fake fails instead of using your credentials.
 

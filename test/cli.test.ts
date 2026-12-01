@@ -10,6 +10,7 @@ const root = new URL("../", import.meta.url);
 const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as {
 	name: string;
 	version: string;
+	private?: boolean;
 	bin: Record<string, string>;
 	scripts: Record<string, string>;
 };
@@ -107,6 +108,10 @@ describe("workbench-board package", () => {
 		expect(pkg.scripts.prepare).toBe("npm run build");
 		expect(pkg.scripts.postbuild).toContain("chmodSync('dist/cli.js', 0o755)");
 	});
+
+	it("is private, so npm refuses to publish it", () => {
+		expect(pkg.private).toBe(true);
+	});
 });
 
 describe("workbench-board init", () => {
@@ -130,6 +135,29 @@ describe("workbench-board init", () => {
 			code: 1,
 			stderr:
 				"workbench-board init: init creates a GitHub App in your browser, so it does not run in CI.\n",
+		});
+	});
+
+	it("prints a usage that runs the CLI from a pinned GitHub ref", async () => {
+		const result = await new Promise<{ code: number | null; stderr: string }>(
+			(resolve) => {
+				execFile(
+					process.execPath,
+					[cli, "init", "review"],
+					{ env: { PATH: process.env.PATH } },
+					(error, _stdout, stderr) =>
+						resolve({
+							code: error === null ? 0 : (error.code as number),
+							stderr,
+						}),
+				);
+			},
+		);
+
+		expect(result).toEqual({
+			code: 1,
+			stderr:
+				"workbench-board init: name the organization with --org. Usage: npx -y github:mike-bronner/workbench-board#<tag> init <build|review> --org <organization> [--name <App name>] [--secret-org-repos <repo,...>] [--secret-repos <repo,...>].\n",
 		});
 	});
 });

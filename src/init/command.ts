@@ -21,7 +21,7 @@ const waitMinutes = 15;
 const login = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const repoName = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 const usage =
-	"Usage: npx workbench-board init <build|review> --org <organization> [--name <App name>] [--secret-org-repos <repo,...>] [--secret-repos <repo,...>]";
+	"Usage: npx -y github:mike-bronner/workbench-board#<tag> init <build|review> --org <organization> [--name <App name>] [--secret-org-repos <repo,...>] [--secret-repos <repo,...>]";
 
 const say = (line: string) => process.stdout.write(`${line}\n`);
 const warn = (line: string) => process.stderr.write(`${line}\n`);
