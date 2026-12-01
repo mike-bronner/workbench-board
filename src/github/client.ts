@@ -1,4 +1,4 @@
-import type { KeyObject } from "node:crypto";
+import { createHash, type KeyObject } from "node:crypto";
 import { z } from "zod";
 import { login, type Settings } from "../settings/schema.js";
 import {
@@ -19,6 +19,7 @@ import { isCI } from "./runtime.js";
 
 export interface GitHubApi {
 	readonly identity: string;
+	login(): Promise<string>;
 	graphql<T = unknown>(
 		query: string,
 		variables?: Record<string, unknown>,
@@ -41,6 +42,10 @@ const ghTokenLifetime = 10 * 60_000;
 
 const installation = z.object({ id: z.int().positive() });
 const accessToken = z.object({ token: z.string(), expires_at: z.string() });
+const userAnswer = z.object({ login });
+const appAnswer = z.object({
+	slug: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,99})$/i),
+});
 
 function remember<K, V>(
 	cache: Map<K, Promise<V>>,
@@ -65,6 +70,7 @@ export function createGitHubClient(): GitHubClient {
 	const tokens = new Map<string, Promise<Expiring>>();
 	const keys = new Map<string, Promise<KeyObject>>();
 	const installations = new Map<string, Promise<number | null>>();
+	const logins = new Map<string, Promise<string>>();
 
 	async function fresh(
 		key: string,
@@ -154,9 +160,57 @@ export function createGitHubClient(): GitHubClient {
 			});
 	}
 
-	function api(identity: string, auth: () => Promise<string>): GitHubApi {
+	function tokenLogin(name: string, identity: TokenIdentity) {
+		const auth = tokenAuth(name, identity);
+		return async () => {
+			const token = await auth();
+			return remember(
+				logins,
+				`token:${createHash("sha256").update(token).digest("hex")}`,
+				async () => {
+					let reply: unknown;
+					try {
+						reply = await send(token, "GET", "/user");
+					} catch (error) {
+						if (error instanceof GitHubError && error.status === 403) {
+							throw new GitHubError(
+								`${name}: GitHub gives this token no user login, as with the GitHub Actions GITHUB_TOKEN. A token identity needs a user token, such as a classic personal access token or a gh OAuth token.`,
+								403,
+							);
+						}
+						throw error;
+					}
+					const answer = userAnswer.safeParse(reply);
+					if (!answer.success) {
+						throw new GitHubError(`${name}: GitHub's user answer has no login`);
+					}
+					return answer.data.login;
+				},
+			);
+		};
+	}
+
+	function appLogin(name: string, identity: AppIdentity) {
+		return () =>
+			remember(logins, `app:${identity.appId}`, async () => {
+				const answer = appAnswer.safeParse(
+					await send(await jwtFor(name, identity), "GET", "/app"),
+				);
+				if (!answer.success) {
+					throw new GitHubError(`${name}: GitHub's App answer has no slug`);
+				}
+				return `${answer.data.slug}[bot]`;
+			});
+	}
+
+	function api(
+		identity: string,
+		auth: () => Promise<string>,
+		actingLogin: () => Promise<string>,
+	): GitHubApi {
 		return {
 			identity,
+			login: actingLogin,
 			async graphql<T>(query: string, variables = {}) {
 				return (await sendGraphql(await auth(), query, variables)) as T;
 			},
@@ -167,7 +221,8 @@ export function createGitHubClient(): GitHubClient {
 	}
 
 	return {
-		forToken: (name, identity) => api(name, tokenAuth(name, identity)),
+		forToken: (name, identity) =>
+			api(name, tokenAuth(name, identity), tokenLogin(name, identity)),
 
 		async forRole(settings, roleName, owner) {
 			if (!login.safeParse(owner).success) {
@@ -195,12 +250,20 @@ export function createGitHubClient(): GitHubClient {
 				);
 			}
 			if (primary.mode === "token") {
-				return api(role.identity, tokenAuth(role.identity, primary));
+				return api(
+					role.identity,
+					tokenAuth(role.identity, primary),
+					tokenLogin(role.identity, primary),
+				);
 			}
 			if (board.ownerType === "organization") {
 				const id = await installationFor(role.identity, primary, board.owner);
 				if (id !== null) {
-					return api(role.identity, appAuth(role.identity, primary, id));
+					return api(
+						role.identity,
+						appAuth(role.identity, primary, id),
+						appLogin(role.identity, primary),
+					);
 				}
 			}
 
@@ -215,7 +278,11 @@ export function createGitHubClient(): GitHubClient {
 						: `${roleName}: the App of ${role.identity} is not installed for ${board.owner}, and the role names no token fallback`,
 				);
 			}
-			return api(role.fallback, tokenAuth(role.fallback, fallback));
+			return api(
+				role.fallback,
+				tokenAuth(role.fallback, fallback),
+				tokenLogin(role.fallback, fallback),
+			);
 		},
 	};
 }

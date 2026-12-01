@@ -94,6 +94,13 @@ A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anythi
 - A role acts as its own identity. Where its App is not installed, and on a user-owned board, it acts as its fallback token identity.
 - An error names the identity and where its secret comes from, never the secret.
 
+## Identity rules
+
+- Each identity learns its login from GitHub. An App acts as its bot login, `<slug>[bot]`, learned once per run. A token identity acts as the user login of its token, whatever the settings name, learned once for each token it uses.
+- A token identity needs a user token, such as a classic personal access token or a gh OAuth token. The GitHub Actions `GITHUB_TOKEN` has no user login, so a token identity that uses it is refused.
+- Every comment and review ends with a short footer that names the role, and one hidden marker, `<!-- workbench-board:role=<role> -->`. A body that already carries the role's own marker keeps one marker. A body that claims another role is refused.
+- GitHub lets no author approve or request changes on their own pull request. A review whose acting login is the pull request's author is refused before anything is written. A comment by the author goes through.
+
 ## Develop
 
 ```sh

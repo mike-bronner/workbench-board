@@ -4,6 +4,12 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	markBody,
+	postComment,
+	type ReviewEvent,
+	submitReview,
+} from "../src/github/authorship.js";
 import { createGitHubClient } from "../src/github/client.js";
 import { githubFileReader } from "../src/github/file-reader.js";
 import { GitHubError } from "../src/github/http.js";
@@ -1278,4 +1284,507 @@ describe("githubFileReader", () => {
 			expect(calls).toEqual([]);
 		},
 	);
+});
+
+function appSlugRoute(slugs: Record<number, string>): Route {
+	return (call) => {
+		const payload = (authOf(call) ?? "").split(".")[1] ?? "";
+		const { iss } = JSON.parse(Buffer.from(payload, "base64url").toString());
+		const slug = slugs[iss];
+		return slug === undefined
+			? { status: 404, body: { message: "Not Found" } }
+			: { status: 200, body: { slug } };
+	};
+}
+
+const signedIn = (call: Call) => `${call.method} ${call.path}`;
+
+describe("the acting login", () => {
+	it("is the App's bot login, learned with its JWT and cached per App", async () => {
+		const routes = appRoutes({ acme: 42, globex: 43 });
+		routes["GET /app"] = appSlugRoute({ 1002: "acme-build" });
+		const { calls } = fake({
+			commands: { [keychainCommand("build-app")]: pem },
+			routes,
+		});
+		const client = createGitHubClient();
+
+		const onAcme = await client.forRole(settings, "watson", "acme");
+		const onGlobex = await client.forRole(settings, "watson", "globex");
+		const logins = [
+			await onAcme.login(),
+			await onAcme.login(),
+			await onGlobex.login(),
+		];
+
+		expect(logins).toEqual([
+			"acme-build[bot]",
+			"acme-build[bot]",
+			"acme-build[bot]",
+		]);
+		const lookups = calls.filter((call) => call.path === "/app");
+		expect(lookups.map(signedIn)).toEqual(["GET /app"]);
+		const { signed, claims } = jwtClaims(authOf(lookups[0]) ?? "");
+		expect([signed, claims.iss]).toEqual([true, 1002]);
+	});
+
+	it("keeps the bot logins of two Apps apart", async () => {
+		const routes = appRoutes({ acme: 42 });
+		routes["GET /app"] = appSlugRoute({
+			1002: "acme-build",
+			1003: "acme-review",
+		});
+		fake({
+			commands: {
+				[keychainCommand("build-app")]: pem,
+				[keychainCommand("review-app")]: pem,
+			},
+			routes,
+		});
+		const client = createGitHubClient();
+
+		const build = await client.forRole(settings, "watson", "acme");
+		const review = await client.forRole(settings, "holmes", "acme");
+
+		expect([await build.login(), await review.login()]).toEqual([
+			"acme-build[bot]",
+			"acme-review[bot]",
+		]);
+	});
+
+	it("is a token identity's user login from GitHub, not from the settings", async () => {
+		const { calls } = fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: { "GET /user": { status: 200, body: { login: "jdoe-ci" } } },
+		});
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		expect([await github.login(), await github.login()]).toEqual([
+			"jdoe-ci",
+			"jdoe-ci",
+		]);
+		expect(calls.map(signedIn)).toEqual(["GET /user"]);
+		expect(authOf(calls[0])).toBe(envBuild);
+	});
+
+	it("is the fallback's user login where the App is not installed, cached across roles", async () => {
+		const routes = appRoutes({ acme: 42 });
+		routes["GET /user"] = { status: 200, body: { login: "jdoe" } };
+		const { calls } = fake({
+			commands: {
+				[keychainCommand("build-app")]: pem,
+				[keychainCommand("triage-app")]: pem,
+				[ghCommand("jdoe")]: ghBuild,
+			},
+			routes,
+		});
+		const client = createGitHubClient();
+
+		const github = await client.forRole(settings, "watson", "globex");
+		const same = await client.forRole(settings, "lestrade", "globex");
+
+		expect([await github.login(), await same.login()]).toEqual([
+			"jdoe",
+			"jdoe",
+		]);
+		const users = calls.filter((call) => call.path === "/user");
+		expect(users.map(authOf)).toEqual([ghBuild]);
+	});
+
+	it("forgets a failed lookup, so the next call asks again", async () => {
+		let answers = 0;
+		const { calls } = fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: {
+				"GET /user": () =>
+					++answers === 1
+						? { status: 502, body: { message: "Bad Gateway" } }
+						: { status: 200, body: { login: "jdoe" } },
+			},
+		});
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		expect((await caught(github.login())).status).toBe(502);
+		expect(await github.login()).toBe("jdoe");
+		expect(calls.map(signedIn)).toEqual(["GET /user", "GET /user"]);
+	});
+
+	it.each([
+		[{}, "build-token: GitHub's user answer has no login"],
+		[{ login: "bad login!" }, "build-token: GitHub's user answer has no login"],
+	])("refuses a user answer of %j", async (body, message) => {
+		fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: { "GET /user": { status: 200, body } },
+		});
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		expect((await caught(github.login())).message).toBe(message);
+	});
+
+	it.each([{}, { slug: "" }, { slug: "../x" }])(
+		"refuses an App answer of %j",
+		async (body) => {
+			const routes = appRoutes({ acme: 42 });
+			routes["GET /app"] = { status: 200, body };
+			fake({
+				commands: { [keychainCommand("build-app")]: pem },
+				routes,
+			});
+			const github = await createGitHubClient().forRole(
+				settings,
+				"watson",
+				"acme",
+			);
+
+			expect((await caught(github.login())).message).toBe(
+				"build-app: GitHub's App answer has no slug",
+			);
+		},
+	);
+});
+
+describe("comments and reviews", () => {
+	const pull = "/repos/acme/api/pulls/7";
+
+	function teamRoutes(author: string) {
+		const routes = perAppRoutes("acme", {
+			1002: [12, installationToken("build")],
+			1003: [13, installationToken("review")],
+		});
+		routes["GET /app"] = appSlugRoute({
+			1002: "acme-build",
+			1003: "acme-review",
+		});
+		routes[`GET ${pull}`] = { status: 200, body: { user: { login: author } } };
+		routes[`POST ${pull}/reviews`] = { status: 200, body: { id: 1 } };
+		routes["POST /repos/acme/api/issues/7/comments"] = {
+			status: 201,
+			body: { id: 2 },
+		};
+		return routes;
+	}
+
+	function team(author: string) {
+		return fake({
+			commands: {
+				[keychainCommand("build-app")]: pem,
+				[keychainCommand("review-app")]: pem,
+			},
+			routes: teamRoutes(author),
+		});
+	}
+
+	const repoCalls = (calls: Call[]) =>
+		calls.filter((call) => call.path.startsWith("/repos/")).map(signedIn);
+
+	it("refuses an approval by the pull request's author before any write", async () => {
+		const { calls } = team("acme-build[bot]");
+		const github = await createGitHubClient().forRole(
+			settings,
+			"watson",
+			"acme",
+		);
+
+		const error = await caught(
+			submitReview(github, "watson", "acme/api", 7, "APPROVE", "Ship it."),
+		);
+
+		expect(error.message).toBe(
+			"watson: acme-build[bot] wrote acme/api#7, and GitHub lets no author approve or request changes on their own pull request. Review it as a role with another identity.",
+		);
+		expect(repoCalls(calls)).toEqual([`GET ${pull}`]);
+	});
+
+	it("refuses a change request when the author's login differs only in case", async () => {
+		const { calls } = fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: {
+				"GET /user": { status: 200, body: { login: "jdoe" } },
+				[`GET ${pull}`]: { status: 200, body: { user: { login: "JDoe" } } },
+			},
+		});
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		const error = await caught(
+			submitReview(github, "watson", "acme/api", 7, "REQUEST_CHANGES", "Fix."),
+		);
+
+		expect(error.message).toMatch(/^watson: jdoe wrote acme\/api#7, /);
+		expect(calls.map(signedIn)).toEqual([`GET ${pull}`, "GET /user"]);
+	});
+
+	it("sends a review by another identity with its marked body", async () => {
+		const { calls } = team("acme-build[bot]");
+		const github = await createGitHubClient().forRole(
+			settings,
+			"holmes",
+			"acme",
+		);
+
+		await submitReview(
+			github,
+			"holmes",
+			"acme/api",
+			7,
+			"REQUEST_CHANGES",
+			"Add a test.",
+		);
+
+		expect(repoCalls(calls)).toEqual([`GET ${pull}`, `POST ${pull}/reviews`]);
+		const review = calls.at(-1);
+		expect(authOf(review)).toBe(installationToken("review"));
+		expect(review?.body).toEqual({
+			event: "REQUEST_CHANGES",
+			body: markBody("holmes", "Add a test."),
+		});
+	});
+
+	it("posts a comment by the pull request's author with its marked body", async () => {
+		const { calls } = team("acme-build[bot]");
+		const github = await createGitHubClient().forRole(
+			settings,
+			"watson",
+			"acme",
+		);
+
+		await postComment(github, "watson", "acme/api", 7, "Ready for review.");
+
+		expect(repoCalls(calls)).toEqual([
+			"POST /repos/acme/api/issues/7/comments",
+		]);
+		expect(authOf(calls.at(-1))).toBe(installationToken("build"));
+		expect(calls.at(-1)?.body).toEqual({
+			body: markBody("watson", "Ready for review."),
+		});
+	});
+
+	it("refuses a review when GitHub's answer names no author", async () => {
+		const routes = teamRoutes("x");
+		routes[`GET ${pull}`] = { status: 200, body: { user: null } };
+		const { calls } = fake({
+			commands: { [keychainCommand("review-app")]: pem },
+			routes,
+		});
+		const github = await createGitHubClient().forRole(
+			settings,
+			"holmes",
+			"acme",
+		);
+
+		const error = await caught(
+			submitReview(github, "holmes", "acme/api", 7, "APPROVE", "Good."),
+		);
+
+		expect(error.message).toBe(
+			"acme/api#7: GitHub's pull request answer names no author",
+		);
+		expect(repoCalls(calls)).toEqual([`GET ${pull}`]);
+	});
+
+	it("passes on a failed author lookup without sending the review", async () => {
+		const routes = teamRoutes("x");
+		routes[`GET ${pull}`] = { status: 404, body: { message: "Not Found" } };
+		const { calls } = fake({
+			commands: { [keychainCommand("review-app")]: pem },
+			routes,
+		});
+		const github = await createGitHubClient().forRole(
+			settings,
+			"holmes",
+			"acme",
+		);
+
+		const error = await caught(
+			submitReview(github, "holmes", "acme/api", 7, "APPROVE", "Good."),
+		);
+
+		expect(error.status).toBe(404);
+		expect(repoCalls(calls)).toEqual([`GET ${pull}`]);
+	});
+
+	it.each([
+		[
+			"a body marked for another role",
+			["acme/api", 7, "APPROVE", markBody("watson", "Mine.")],
+			"holmes: the body is already marked as written by the watson role",
+		],
+		[
+			"a review event that is not formal",
+			["acme/api", 7, "COMMENT", "Hm."],
+			"the review event must be APPROVE or REQUEST_CHANGES",
+		],
+		[
+			"a repository that is not owner/name",
+			["acme/api/../web", 7, "APPROVE", "Good."],
+			"the repository is not owner/name",
+		],
+		[
+			"a number that is not a positive whole number",
+			["acme/api", 0, "APPROVE", "Good."],
+			"the number is not a positive whole number",
+		],
+	] as const)("refuses %s before any call", async (_, args, message) => {
+		const { calls, runs } = fake();
+		const github = createGitHubClient().forToken("review-token", {
+			mode: "token",
+			env: "REVIEW_TOKEN",
+		});
+
+		const error = await caught(
+			submitReview(
+				github,
+				"holmes",
+				args[0],
+				args[1],
+				args[2] as ReviewEvent,
+				args[3],
+			),
+		);
+
+		expect(error.message).toBe(message);
+		expect(calls).toEqual([]);
+		expect(runs).toEqual([]);
+	});
+
+	it("refuses a comment marked for another role before any call", async () => {
+		const { calls } = fake();
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		const error = await caught(
+			postComment(github, "watson", "acme/api", 7, markBody("holmes", "No.")),
+		);
+
+		expect(error.message).toBe(
+			"watson: the body is already marked as written by the holmes role",
+		);
+		expect(calls).toEqual([]);
+	});
+});
+
+describe("the acting login of a token", () => {
+	const soloToken = { mode: "token", env: "SOLO_TOKEN" } as const;
+	const reviewToken = { mode: "token", env: "REVIEW_TOKEN" } as const;
+
+	function userRoute(logins: Record<string, string>): Route {
+		return (call) => {
+			const found = logins[authOf(call) ?? ""];
+			return found === undefined
+				? { status: 401, body: { message: "Bad credentials" } }
+				: { status: 200, body: { login: found } };
+		};
+	}
+
+	it("refuses a token GitHub gives no user login, and sends no review", async () => {
+		const pull = "/repos/acme/api/pulls/7";
+		const { calls } = fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: {
+				"GET /user": {
+					status: 403,
+					body: { message: "Resource not accessible by integration" },
+				},
+				[`GET ${pull}`]: { status: 200, body: { user: { login: "jdoe" } } },
+				[`POST ${pull}/reviews`]: { status: 200, body: { id: 1 } },
+			},
+		});
+		const github = createGitHubClient().forToken("build-token", buildToken);
+		const message =
+			"build-token: GitHub gives this token no user login, as with the GitHub Actions GITHUB_TOKEN. A token identity needs a user token, such as a classic personal access token or a gh OAuth token.";
+
+		const fromLogin = await caught(github.login());
+		const fromReview = await caught(
+			submitReview(github, "holmes", "acme/api", 7, "APPROVE", "Good."),
+		);
+
+		expect([fromLogin.message, fromReview.message]).toEqual([message, message]);
+		expect(fromLogin.status).toBe(403);
+		expectHidden(fromLogin, envBuild);
+		expect(calls.map(signedIn)).not.toContain(`POST ${pull}/reviews`);
+	});
+
+	it("learns the login again when gh's active account gives a new token", async () => {
+		const commands: Record<string, string> = { [ghCommand()]: ghBuild };
+		const { calls, clock } = fake({
+			commands,
+			routes: {
+				"GET /user": userRoute({ [ghBuild]: "jdoe", [ghActive]: "jroe" }),
+			},
+		});
+		const github = createGitHubClient().forToken("solo", soloToken);
+
+		const before = [await github.login(), await github.login()];
+		commands[ghCommand()] = ghActive;
+		clock.set(start + 6 * minute);
+		const after = await github.login();
+
+		expect(before).toEqual(["jdoe", "jdoe"]);
+		expect(after).toBe("jroe");
+		expect(calls.map(authOf)).toEqual([ghBuild, ghActive]);
+	});
+
+	it("keeps the logins of two token identities apart", async () => {
+		const { calls } = fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild, REVIEW_TOKEN: ghReview },
+			routes: {
+				"GET /user": userRoute({ [envBuild]: "jdoe", [ghReview]: "jroe" }),
+			},
+		});
+		const client = createGitHubClient();
+		const build = client.forToken("build-token", buildToken);
+		const review = client.forToken("review-token", reviewToken);
+
+		expect([
+			await build.login(),
+			await review.login(),
+			await build.login(),
+			await review.login(),
+		]).toEqual(["jdoe", "jroe", "jdoe", "jroe"]);
+		expect(calls.map(signedIn)).toEqual(["GET /user", "GET /user"]);
+	});
+});
+
+describe("the acting login of an App", () => {
+	it("forgets a failed lookup, so the next call asks again", async () => {
+		let answers = 0;
+		const routes = appRoutes({ acme: 42 });
+		routes["GET /app"] = () =>
+			++answers === 1
+				? { status: 502, body: { message: "Bad Gateway" } }
+				: { status: 200, body: { slug: "acme-build" } };
+		const { calls } = fake({
+			commands: { [keychainCommand("build-app")]: pem },
+			routes,
+		});
+		const github = await createGitHubClient().forRole(
+			settings,
+			"watson",
+			"acme",
+		);
+
+		expect((await caught(github.login())).status).toBe(502);
+		expect(await github.login()).toBe("acme-build[bot]");
+		expect(calls.filter((call) => call.path === "/app").map(signedIn)).toEqual([
+			"GET /app",
+			"GET /app",
+		]);
+	});
+});
+
+describe("postComment", () => {
+	it.each([
+		["acme/api/../web", 7, "the repository is not owner/name"],
+		["acme/api", 0, "the number is not a positive whole number"],
+	])("refuses %s #%i before any call", async (repository, number, message) => {
+		const { calls, runs } = fake();
+		const github = createGitHubClient().forToken("build-token", buildToken);
+
+		const error = await caught(
+			postComment(github, "watson", repository, number, "Hi."),
+		);
+
+		expect(error.message).toBe(message);
+		expect(calls).toEqual([]);
+		expect(runs).toEqual([]);
+	});
 });
