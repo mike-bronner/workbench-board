@@ -101,7 +101,9 @@ export async function send(
 
 const graphqlAnswer = z.object({
 	data: z.unknown().optional(),
-	errors: z.array(z.object({ message: z.string() })).optional(),
+	errors: z
+		.array(z.object({ message: z.string(), type: z.string().optional() }))
+		.optional(),
 });
 
 export async function sendGraphql(
@@ -118,7 +120,10 @@ export async function sendGraphql(
 	const { data, errors = [] } = parsed.data;
 	if (errors.length > 0) {
 		const messages = errors.map((error) => shown(error.message, token));
-		throw new GitHubError(`GraphQL request failed: ${messages.join("; ")}`);
+		throw new GitHubError(
+			`GraphQL request failed: ${messages.join("; ")}`,
+			errors.every((error) => error.type === "NOT_FOUND") ? 404 : undefined,
+		);
 	}
 	if (data === undefined || data === null) {
 		throw new GitHubError("GraphQL: GitHub's answer has no data");

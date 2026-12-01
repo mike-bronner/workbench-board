@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import { type Document, parseDocument } from "yaml";
 import {
 	type GitHubFileReader,
-	loadSettingsFromFile,
 	loadSettingsFromGitHub,
 	parseSettings,
 	SettingsError,
@@ -861,49 +860,6 @@ describe("parseSettings with secrets", () => {
 	});
 });
 
-describe("loadSettingsFromFile", () => {
-	it("loads settings from a local path", async () => {
-		expect(await loadSettingsFromFile(fixture)).toEqual(parseSettings(valid));
-	});
-
-	it("names the path and the reason when the file cannot be read", async () => {
-		const missing = fileURLToPath(
-			new URL("fixtures/missing.yml", import.meta.url),
-		);
-
-		await expect(loadSettingsFromFile(missing)).rejects.toMatchObject({
-			name: "SettingsError",
-			source: missing,
-			problems: ["the file could not be read (ENOENT)"],
-		});
-	});
-
-	it("names the path when the path is a directory", async () => {
-		const directory = fileURLToPath(new URL("fixtures/", import.meta.url));
-
-		await expect(loadSettingsFromFile(directory)).rejects.toMatchObject({
-			name: "SettingsError",
-			source: directory,
-			problems: ["the file could not be read (EISDIR)"],
-		});
-	});
-
-	it("names the path when the file content is invalid", async () => {
-		const invalid = fileURLToPath(
-			new URL("fixtures/invalid-settings.yml", import.meta.url),
-		);
-
-		await expect(loadSettingsFromFile(invalid)).rejects.toSatisfy(
-			(error: SettingsError) =>
-				error instanceof SettingsError &&
-				error.source === invalid &&
-				error.message.startsWith(
-					`${invalid} is not valid settings:\n- boards: `,
-				),
-		);
-	});
-});
-
 describe("loadSettingsFromGitHub", () => {
 	function readerOf(files: Record<string, string>) {
 		const calls: string[] = [];
@@ -916,24 +872,60 @@ describe("loadSettingsFromGitHub", () => {
 		return { reader, calls };
 	}
 
+	const acmeOnly = edited((doc) => doc.deleteIn(["boards", 1]));
+
 	it("reads the dot-file from the owner's .github repository", async () => {
 		const { reader, calls } = readerOf({
-			"acme/.github/.workbench-board.yml": valid,
+			"acme/.github/.workbench-board.yml": acmeOnly,
 		});
 
 		expect(await loadSettingsFromGitHub("acme", reader)).toEqual(
-			parseSettings(valid),
+			parseSettings(acmeOnly),
 		);
 		expect(calls).toEqual(["acme/.github/.workbench-board.yml"]);
 	});
 
-	it("refuses a missing dot-file, naming where it looked", async () => {
+	it("matches the owner in any case", async () => {
+		const { reader } = readerOf({
+			"ACME/.github/.workbench-board.yml": acmeOnly,
+		});
+
+		expect(await loadSettingsFromGitHub("ACME", reader)).toEqual(
+			parseSettings(acmeOnly),
+		);
+	});
+
+	it("answers null for a missing dot-file", async () => {
 		const { reader } = readerOf({});
+
+		expect(await loadSettingsFromGitHub("acme", reader)).toBeNull();
+	});
+
+	it("refuses a board another owner owns, naming the field", async () => {
+		const { reader } = readerOf({ "acme/.github/.workbench-board.yml": valid });
 
 		await expect(loadSettingsFromGitHub("acme", reader)).rejects.toMatchObject({
 			name: "SettingsError",
 			source: "acme/.github/.workbench-board.yml",
-			problems: ["the file does not exist"],
+			problems: [
+				"boards[1].owner: the board must belong to acme, whose .github repository holds this file",
+				"boards[1].repos[0]: the repository must belong to acme, whose .github repository holds this file",
+			],
+		});
+	});
+
+	it("refuses another owner's repository on the owner's own board", async () => {
+		const { reader } = readerOf({
+			"acme/.github/.workbench-board.yml": edited((doc) => {
+				doc.deleteIn(["boards", 1]);
+				doc.setIn(["boards", 0, "repos", 1], "globex/web");
+			}),
+		});
+
+		await expect(loadSettingsFromGitHub("acme", reader)).rejects.toMatchObject({
+			problems: [
+				"boards[0].repos[1]: the repository must belong to acme, whose .github repository holds this file",
+			],
 		});
 	});
 

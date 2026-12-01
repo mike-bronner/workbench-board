@@ -47,7 +47,7 @@ const appAnswer = z.object({
 	slug: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,99})$/i),
 });
 
-function remember<K, V>(
+export function remember<K, V>(
 	cache: Map<K, Promise<V>>,
 	key: K,
 	make: () => Promise<V>,
@@ -101,6 +101,9 @@ export function createGitHubClient(): GitHubClient {
 		return appJwt(identity.appId, key);
 	}
 
+	const installationKey = (identity: AppIdentity, owner: string) =>
+		`${identity.appId}:${owner.toLowerCase()}`;
+
 	function installationFor(
 		name: string,
 		identity: AppIdentity,
@@ -108,7 +111,7 @@ export function createGitHubClient(): GitHubClient {
 	): Promise<number | null> {
 		return remember(
 			installations,
-			`${identity.appId}:${owner.toLowerCase()}`,
+			installationKey(identity, owner),
 			async () => {
 				try {
 					const answer = installation.safeParse(
@@ -132,15 +135,40 @@ export function createGitHubClient(): GitHubClient {
 		);
 	}
 
-	function appAuth(name: string, identity: AppIdentity, id: number) {
+	async function mint(
+		name: string,
+		identity: AppIdentity,
+		owner: string,
+		id: number,
+	): Promise<unknown> {
+		try {
+			return await send(
+				await jwtFor(name, identity),
+				"POST",
+				`/app/installations/${id}/access_tokens`,
+			);
+		} catch (error) {
+			if (error instanceof GitHubError && error.status === 404) {
+				installations.delete(installationKey(identity, owner));
+				throw new GitHubError(
+					`${name}: GitHub found no installation of the App for ${owner} when minting a token, so it may no longer be installed there. The next call looks the installation up again.`,
+					404,
+				);
+			}
+			throw error;
+		}
+	}
+
+	function appAuth(
+		name: string,
+		identity: AppIdentity,
+		owner: string,
+		id: number,
+	) {
 		return () =>
 			fresh(`app:${identity.appId}:${id}`, async () => {
 				const answer = accessToken.safeParse(
-					await send(
-						await jwtFor(name, identity),
-						"POST",
-						`/app/installations/${id}/access_tokens`,
-					),
+					await mint(name, identity, owner, id),
 				);
 				const expiresAt = answer.success
 					? Date.parse(answer.data.expires_at)
@@ -172,7 +200,11 @@ export function createGitHubClient(): GitHubClient {
 					try {
 						reply = await send(token, "GET", "/user");
 					} catch (error) {
-						if (error instanceof GitHubError && error.status === 403) {
+						if (
+							error instanceof GitHubError &&
+							error.status === 403 &&
+							/resource not accessible by integration/i.test(error.message)
+						) {
 							throw new GitHubError(
 								`${name}: GitHub gives this token no user login, as with the GitHub Actions GITHUB_TOKEN. A token identity needs a user token, such as a classic personal access token or a gh OAuth token.`,
 								403,
@@ -261,7 +293,7 @@ export function createGitHubClient(): GitHubClient {
 				if (id !== null) {
 					return api(
 						role.identity,
-						appAuth(role.identity, primary, id),
+						appAuth(role.identity, primary, board.owner, id),
 						appLogin(role.identity, primary),
 					);
 				}

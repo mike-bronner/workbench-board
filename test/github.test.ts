@@ -22,6 +22,11 @@ const valid = readFileSync(
 	"utf8",
 );
 const settings = parseSettings(valid);
+const acmeOnly = valid.replace(
+	/\n {2}- owner: globex[\s\S]*?(?=\n\nidentities:)/,
+	"",
+);
+const acmeSettings = parseSettings(acmeOnly);
 
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = keys.privateKey.export({ type: "pkcs1", format: "pem" }).toString();
@@ -719,6 +724,82 @@ describe("an App identity", () => {
 		expectHidden(error, installationToken("acme"));
 	});
 
+	it("drops a cached installation when a token mint answers 404, naming the identity and owner", async () => {
+		let lookups = 0;
+		const routes = appRoutes({ acme: 43 });
+		routes["GET /orgs/acme/installation"] = () => {
+			lookups += 1;
+			return { status: 200, body: { id: lookups === 1 ? 42 : 43 } };
+		};
+		routes["POST /app/installations/42/access_tokens"] = {
+			status: 404,
+			body: { message: "Not Found" },
+		};
+		const { calls } = fake({
+			commands: { [keychainCommand("build-app")]: pem },
+			routes,
+		});
+		const client = createGitHubClient();
+		const github = await client.forRole(settings, "watson", "acme");
+
+		const error = await caught(github.rest("GET", "/repos/acme/api"));
+		const again = await client.forRole(settings, "watson", "acme");
+		await again.rest("GET", "/repos/acme/api");
+
+		expect(error.message).toBe(
+			"build-app: GitHub found no installation of the App for acme when minting a token, so it may no longer be installed there. The next call looks the installation up again.",
+		);
+		expect(error.status).toBe(404);
+		expectHidden(error, pemBody);
+		expect(lookups).toBe(2);
+		expect(authOf(calls.at(-1))).toBe(installationToken("43"));
+	});
+
+	it.each([
+		[500, "Server Error"],
+		[403, "API rate limit exceeded for installation ID 42."],
+		[403, "This installation has been suspended"],
+	])(
+		"keeps a cached installation when a token mint answers %s: %s",
+		async (status, message) => {
+			let lookups = 0;
+			let mints = 0;
+			const routes = appRoutes({ acme: 42 });
+			routes["GET /orgs/acme/installation"] = () => {
+				lookups += 1;
+				return { status: 200, body: { id: 42 } };
+			};
+			routes["POST /app/installations/42/access_tokens"] = () => {
+				mints += 1;
+				return mints === 1
+					? { status, body: { message } }
+					: {
+							status: 201,
+							body: {
+								token: installationToken("42"),
+								expires_at: new Date(start + hour).toISOString(),
+							},
+						};
+			};
+			fake({ commands: { [keychainCommand("build-app")]: pem }, routes });
+			const client = createGitHubClient();
+			const github = await client.forRole(settings, "watson", "acme");
+
+			const error = await caught(github.rest("GET", "/repos/acme/api"));
+			await (await client.forRole(settings, "watson", "acme")).rest(
+				"GET",
+				"/repos/acme/api",
+			);
+
+			expect(error.message).toBe(
+				`POST /app/installations/42/access_tokens failed with ${status}: ${message}`,
+			);
+			expect(error.status).toBe(status);
+			expect(lookups).toBe(1);
+			expect(mints).toBe(2);
+		},
+	);
+
 	it("reports a refused JWT without repeating it", async () => {
 		const routes = appRoutes({});
 		routes["GET /orgs/acme/installation"] = {
@@ -1064,6 +1145,26 @@ describe("requests", () => {
 	});
 
 	it.each([
+		[[{ type: "NOT_FOUND" }, { type: "NOT_FOUND" }], 404],
+		[[{ type: "NOT_FOUND" }, { type: "FORBIDDEN" }], undefined],
+		[[{ type: "NOT_FOUND" }, {}], undefined],
+	])("marks GraphQL errors %j as status %s", async (types, status) => {
+		const { github } = tokenClient({
+			"POST /graphql": {
+				status: 200,
+				body: {
+					data: { node: null },
+					errors: types.map((type) => ({ ...type, message: "Missing." })),
+				},
+			},
+		});
+
+		const error = await caught(github.graphql("{ viewer { login } }"));
+
+		expect(error.status).toBe(status);
+	});
+
+	it.each([
 		["no data", { data: null }, "GraphQL: GitHub's answer has no data"],
 		[
 			"neither data nor errors shape",
@@ -1208,28 +1309,24 @@ describe("githubFileReader", () => {
 				body: {
 					type: "file",
 					encoding: "base64",
-					content: Buffer.from(valid)
+					content: Buffer.from(acmeOnly)
 						.toString("base64")
 						.replace(/.{60}/g, "$&\n"),
 				},
 			},
 		});
 
-		expect(await loadSettingsFromGitHub("acme", reader)).toEqual(settings);
+		expect(await loadSettingsFromGitHub("acme", reader)).toEqual(acmeSettings);
 		expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
 			dotFile,
 		]);
 		expect(authOf(calls[0])).toBe(envBuild);
 	});
 
-	it("reports a missing dot-file as missing", async () => {
+	it("answers null for a missing dot-file", async () => {
 		const { reader } = readerClient({});
 
-		await expect(loadSettingsFromGitHub("acme", reader)).rejects.toMatchObject({
-			name: "SettingsError",
-			source: "acme/.github/.workbench-board.yml",
-			problems: ["the file does not exist"],
-		});
+		expect(await loadSettingsFromGitHub("acme", reader)).toBeNull();
 	});
 
 	it("passes on a failure other than not found", async () => {
@@ -1701,6 +1798,24 @@ describe("the acting login of a token", () => {
 		expect(fromLogin.status).toBe(403);
 		expectHidden(fromLogin, envBuild);
 		expect(calls.map(signedIn)).not.toContain(`POST ${pull}/reviews`);
+	});
+
+	it.each([
+		"API rate limit exceeded for user ID 1.",
+		"Must have admin rights to Repository.",
+	])("passes on a 403 from GET /user as it is: %s", async (message) => {
+		fake({
+			env: { CI: "true", BUILD_TOKEN: envBuild },
+			routes: { "GET /user": { status: 403, body: { message } } },
+		});
+
+		const error = await caught(
+			createGitHubClient().forToken("build-token", buildToken).login(),
+		);
+
+		expect(error.message).toBe(`GET /user failed with 403: ${message}`);
+		expect(error.status).toBe(403);
+		expectHidden(error, envBuild);
 	});
 
 	it("learns the login again when gh's active account gives a new token", async () => {

@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release is the scaffold. The server answers the MCP handshake and lists no tools yet.
+This release reads boards. It has no tools that write yet.
 
 ## Run the server locally
 
@@ -30,7 +30,15 @@ node dist/cli.js
 
 ## Settings
 
-A team keeps its settings in `.workbench-board.yml` in the board owner's `.github` repository, so one file serves all of the owner's repositories. The server is not wired to the settings yet.
+A team keeps its settings in `.workbench-board.yml` in the board owner's `.github` repository, so one file serves all of the owner's repositories.
+
+A settings file governs only its own owner. Every board it defines must belong to that owner, and every repository it lists must belong to that owner too. A file that names another owner's board or repository is refused, and the error names the field. So one owner's file can never reach, break or override another owner's boards.
+
+The server loads an owner's settings the first time a tool touches one of the owner's repositories or boards, and keeps them only when they load cleanly. To load some owners at start, so that a list or a description covers them before any of their items is touched, name them in `WORKBENCH_BOARD_OWNERS`, separated by commas or spaces. An owner named there must have a settings file.
+
+A settings file names identities on your own machine, such as your gh login. So an agent steered to another owner's repository can act there as your account, if that owner's file names your identities. It can do only what that account may already do there, such as comment on public issues.
+
+The server reads settings files as gh's active login on your own machine, and with the token in `GITHUB_TOKEN` in CI. The GitHub Actions `GITHUB_TOKEN` is enough when it can read the owner's `.github` repository, such as a public one.
 
 ```yaml
 boards:
@@ -90,14 +98,22 @@ Rules the loader enforces:
 A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anything but empty, `0` or `false`. Any other run is a local run.
 
 - A token identity reads its environment variable in CI. On a local run it asks `gh auth token` for the login it names, or for gh's active login when it names none.
-- An App identity reads its private key from its environment variable in CI, and from its Keychain entry on a local run. It signs a short-lived JWT, looks up the App's installation once for each board owner, and reuses each installation token until five minutes before it expires.
+- An App identity reads its private key from its environment variable in CI, and from its Keychain entry on a local run. It signs a short-lived JWT, looks up the App's installation once for each board owner, and reuses each installation token until five minutes before it expires. When GitHub answers a new installation token request with 404, as after the App was uninstalled, the server forgets that installation and looks it up again on the next call.
 - A role acts as its own identity. Where its App is not installed, and on a user-owned board, it acts as its fallback token identity.
 - An error names the identity and where its secret comes from, never the secret.
+
+## Tools
+
+Every tool that reads a board takes a `role`, and reads as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
+
+- `get_item` returns the item, its board field values and the board's field catalog. A repository on no configured board, or an item that is not on its board, is a normal answer with `found: false` and a `reason`. With `blockers: true` it adds the issues that block the item. `has_open_blockers` is `null` when it is not known, and `null` means do not proceed.
+- `list_items` lists items across every loaded board. Select them by logical `states`, or by a role's `lane`: the states its transitions start from. Each board's own Status columns are used. Filter by `status` columns (`null` for no status) and by `labels` (any of them), and set `limit` (1 to 100, 25 by default), `order` (`newest` or `oldest`) and `owner`. When no board is loaded yet, it says so and asks for an `owner` or `WORKBENCH_BOARD_OWNERS`, and it names any owner whose settings did not load.
+- `describe_board` describes the loaded boards, or the boards of one `owner`: owner and number, repositories, the logical-state-to-column map, the claim field names, and each role's kind, lane, identity, identity mode and acting login. With `repo`, it tells whether a board serves that repository.
 
 ## Identity rules
 
 - Each identity learns its login from GitHub. An App acts as its bot login, `<slug>[bot]`, learned once per run. A token identity acts as the user login of its token, whatever the settings name, learned once for each token it uses.
-- A token identity needs a user token, such as a classic personal access token or a gh OAuth token. The GitHub Actions `GITHUB_TOKEN` has no user login, so a token identity that uses it is refused.
+- A token identity needs a user token, such as a classic personal access token or a gh OAuth token. The GitHub Actions `GITHUB_TOKEN` has no user login, so a token identity that uses it is refused. Any other refusal of `GET /user` is reported as GitHub gave it.
 - Every comment and review ends with a short footer that names the role, and one hidden marker, `<!-- workbench-board:role=<role> -->`. A body that already carries the role's own marker keeps one marker. A body that claims another role is refused.
 - GitHub lets no author approve or request changes on their own pull request. A review whose acting login is the pull request's author is refused before anything is written. A comment by the author goes through.
 

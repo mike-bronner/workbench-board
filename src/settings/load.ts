@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { parseDocument } from "yaml";
 import type { z } from "zod";
 import { login, type Settings, settingsSchema } from "./schema.js";
@@ -137,21 +136,25 @@ export function parseSettings(text: string, source = "settings"): Settings {
 	return result.data;
 }
 
-export async function loadSettingsFromFile(path: string): Promise<Settings> {
-	let text: string;
-	try {
-		text = await readFile(path, "utf8");
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
-		throw new SettingsError(path, [`the file could not be read (${code})`]);
-	}
-	return parseSettings(text, path);
+function ownershipProblems(owner: string, settings: Settings): string[] {
+	const owned = (name: string) => name.toLowerCase() === owner.toLowerCase();
+	const rule = `must belong to ${owner}, whose ${settingsRepo} repository holds this file`;
+	return settings.boards.flatMap((board, index) => [
+		...(owned(board.owner)
+			? []
+			: [`boards[${index}].owner: the board ${rule}`]),
+		...board.repos.flatMap((entry, repoIndex) =>
+			owned(entry.split("/")[0] ?? "")
+				? []
+				: [`boards[${index}].repos[${repoIndex}]: the repository ${rule}`],
+		),
+	]);
 }
 
 export async function loadSettingsFromGitHub(
 	owner: string,
 	reader: GitHubFileReader,
-): Promise<Settings> {
+): Promise<Settings | null> {
 	if (!login.safeParse(owner).success) {
 		throw new SettingsError("settings", [
 			"owner: expected a GitHub user or organization login",
@@ -159,8 +162,9 @@ export async function loadSettingsFromGitHub(
 	}
 	const source = `${owner}/${settingsRepo}/${settingsPath}`;
 	const text = await reader.readFile(owner, settingsRepo, settingsPath);
-	if (text === null) {
-		throw new SettingsError(source, ["the file does not exist"]);
-	}
-	return parseSettings(text, source);
+	if (text === null) return null;
+	const settings = parseSettings(text, source);
+	const problems = ownershipProblems(owner, settings);
+	if (problems.length > 0) throw new SettingsError(source, problems);
+	return settings;
 }
