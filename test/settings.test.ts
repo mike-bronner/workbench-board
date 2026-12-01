@@ -1048,9 +1048,10 @@ describe("loadSettingsFromGitHub", () => {
 	function readerOf(files: Record<string, string>) {
 		const calls: string[] = [];
 		const reader: GitHubFileReader = {
-			async readFile(owner, repo, path) {
-				calls.push(`${owner}/${repo}/${path}`);
-				return files[`${owner}/${repo}/${path}`] ?? null;
+			async readFile(owner, repo, path, ref) {
+				const file = `${owner}/${repo}/${path}${ref === undefined ? "" : `@${ref}`}`;
+				calls.push(file);
+				return files[file] ?? null;
 			},
 		};
 		return { reader, calls };
@@ -1126,6 +1127,99 @@ describe("loadSettingsFromGitHub", () => {
 				),
 		);
 	});
+
+	it("reads the dot-file at a named ref, and only there", async () => {
+		const { reader, calls } = readerOf({
+			"acme/.github/.workbench-board.yml@preview/settings": acmeOnly,
+		});
+
+		expect(
+			await loadSettingsFromGitHub("acme", reader, "preview/settings"),
+		).toEqual(parseSettings(acmeOnly));
+		expect(calls).toEqual([
+			"acme/.github/.workbench-board.yml@preview/settings",
+		]);
+	});
+
+	it.each([
+		["a branch", "workbench-board/settings-e46369a189a2"],
+		["a tag", "v1.2.0"],
+		["a commit", "0123456789abcdef0123456789abcdef01234567"],
+		["a SHA-256 commit", "0123456789abcdef".repeat(4)],
+		["a ref of the longest length", `${"x-".repeat(127)}x`],
+	])("accepts %s as the ref", async (_, ref) => {
+		const { reader } = readerOf({
+			[`acme/.github/.workbench-board.yml@${ref}`]: acmeOnly,
+		});
+
+		expect(await loadSettingsFromGitHub("acme", reader, ref)).toEqual(
+			parseSettings(acmeOnly),
+		);
+	});
+
+	it("refuses a missing dot-file at a named ref, naming the ref", async () => {
+		const { reader } = readerOf({
+			"acme/.github/.workbench-board.yml": acmeOnly,
+		});
+
+		await expect(
+			loadSettingsFromGitHub("acme", reader, "preview"),
+		).rejects.toMatchObject({
+			name: "SettingsError",
+			message:
+				"acme/.github/.workbench-board.yml at ref preview is not valid settings:\n- the ref or the file does not exist",
+		});
+	});
+
+	it("keeps a previewed file to its own owner, naming the ref", async () => {
+		const { reader } = readerOf({
+			"acme/.github/.workbench-board.yml@preview": valid,
+		});
+
+		await expect(
+			loadSettingsFromGitHub("acme", reader, "preview"),
+		).rejects.toMatchObject({
+			source: "acme/.github/.workbench-board.yml at ref preview",
+			problems: [
+				"boards[1].owner: the board must belong to acme, whose .github repository holds this file",
+				"boards[1].repos[0]: the repository must belong to acme, whose .github repository holds this file",
+			],
+		});
+	});
+
+	it.each([
+		["", "expected a branch, tag or commit of a .github repository"],
+		["a b", "expected a branch, tag or commit of a .github repository"],
+		["main..dev", "expected a branch, tag or commit of a .github repository"],
+		["main:x", "expected a branch, tag or commit of a .github repository"],
+		["main@{1}", "expected a branch, tag or commit of a .github repository"],
+		["a\u0007b", "expected a branch, tag or commit of a .github repository"],
+		[
+			`${"x-".repeat(128)}`,
+			"expected a branch, tag or commit of a .github repository",
+		],
+		["a~b", "expected a branch, tag or commit of a .github repository"],
+		["a^b", "expected a branch, tag or commit of a .github repository"],
+		["a?b", "expected a branch, tag or commit of a .github repository"],
+		["a*b", "expected a branch, tag or commit of a .github repository"],
+		["a[b", "expected a branch, tag or commit of a .github repository"],
+		["a\\b", "expected a branch, tag or commit of a .github repository"],
+		["a\u202Eb", "expected a branch, tag or commit of a .github repository"],
+		[`ghp_${"Q9".repeat(18)}`, "holds what looks like a GitHub token"],
+		["Zq9Xw7Vt5R".repeat(7), "holds what looks like a long encoded value"],
+	])(
+		"refuses the ref %j without reading or repeating it",
+		async (ref, problem) => {
+			const { reader, calls } = readerOf({});
+
+			await expect(
+				loadSettingsFromGitHub("acme", reader, ref),
+			).rejects.toMatchObject({
+				message: `settings is not valid settings:\n- ref: ${problem}`,
+			});
+			expect(calls).toEqual([]);
+		},
+	);
 
 	it("refuses an owner that is not a GitHub login without reading", async () => {
 		const { reader, calls } = readerOf({});

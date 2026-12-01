@@ -6193,7 +6193,7 @@ const wholeFile = object({
 	content: string()
 });
 function githubFileReader(github) {
-	return { async readFile(owner, repo, path) {
+	return { async readFile(owner, repo, path, ref) {
 		const parts = [
 			owner,
 			repo,
@@ -6205,15 +6205,16 @@ function githubFileReader(github) {
 			".."
 		].includes(part))) throw new GitHubError("a file path must name a file inside a repository");
 		const [ownerPart, repoPart, ...pathParts] = parts.map(encodeURIComponent);
+		const query = ref === void 0 ? "" : `?${new URLSearchParams({ ref })}`;
 		let answer;
 		try {
-			answer = await github.rest("GET", `/repos/${ownerPart}/${repoPart}/contents/${pathParts.join("/")}`);
+			answer = await github.rest("GET", `/repos/${ownerPart}/${repoPart}/contents/${pathParts.join("/")}${query}`);
 		} catch (error) {
 			if (error instanceof GitHubError && error.status === 404) return null;
 			throw error;
 		}
 		const parsed = wholeFile.safeParse(answer);
-		if (!parsed.success) throw new GitHubError(`${owner}/${repo}/${path} is not a file GitHub returns whole`);
+		if (!parsed.success) throw new GitHubError(`${owner}/${repo}/${path}${ref === void 0 ? "" : ` at ref ${ref}`} is not a file GitHub returns whole`);
 		return Buffer.from(parsed.data.content, "base64").toString("utf8");
 	} };
 }
@@ -12802,6 +12803,15 @@ var import_dist = (/* @__PURE__ */ __commonJSMin(((exports) => {
 })))();
 const settingsRepo = ".github";
 const settingsPath = ".workbench-board.yml";
+const refShape = /^(?!.*\.\.)(?!.*@\{)[^\s\p{Cc}\p{Cf}~^:?*[\\]{1,255}$/u;
+const commitId = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+function refProblem(ref) {
+	if (!refShape.test(ref)) return `expected a branch, tag or commit of a ${settingsRepo} repository`;
+	if (commitId.test(ref)) return void 0;
+	const kind = secretKinds(ref)[0];
+	return kind === void 0 ? void 0 : `holds what looks like ${kind}`;
+}
+const settingsSource = (owner, ref) => `${owner}/${settingsRepo}/${settingsPath}${ref === void 0 ? "" : ` at ref ${ref}`}`;
 var SettingsError = class extends Error {
 	source;
 	problems;
@@ -12880,11 +12890,16 @@ function ownershipProblems(owner, settings) {
 	const rule = `must belong to ${owner}, whose ${settingsRepo} repository holds this file`;
 	return settings.boards.flatMap((board, index) => [...owned(board.owner) ? [] : [`boards[${index}].owner: the board ${rule}`], ...board.repos.flatMap((entry, repoIndex) => owned(entry.split("/")[0] ?? "") ? [] : [`boards[${index}].repos[${repoIndex}]: the repository ${rule}`])]);
 }
-async function loadSettingsFromGitHub(owner, reader) {
+async function loadSettingsFromGitHub(owner, reader, ref) {
 	if (!login.safeParse(owner).success) throw new SettingsError("settings", ["owner: expected a GitHub user or organization login"]);
-	const source = `${owner}/${settingsRepo}/${settingsPath}`;
-	const text = await reader.readFile(owner, settingsRepo, settingsPath);
-	if (text === null) return null;
+	const badRef = ref === void 0 ? void 0 : refProblem(ref);
+	if (badRef !== void 0) throw new SettingsError("settings", [`ref: ${badRef}`]);
+	const source = settingsSource(owner, ref);
+	const text = await reader.readFile(owner, settingsRepo, settingsPath, ref);
+	if (text === null) {
+		if (ref === void 0) return null;
+		throw new SettingsError(source, ["the ref or the file does not exist"]);
+	}
 	const settings = parseSettings(text, source);
 	const problems = ownershipProblems(owner, settings);
 	if (problems.length > 0) throw new SettingsError(source, problems);
@@ -12933,33 +12948,67 @@ function claimIsFresh(board, claimedAt) {
 function statesOf(board) {
 	return Object.keys(board.config.statuses);
 }
+// src/tools/respond.ts
+function safeMessage(error) {
+	if (error instanceof CredentialError) return error.role === void 0 ? `the credentials of ${error.identity} are not available` : `the identity of the ${error.role} role is not available`;
+	return error instanceof GitHubError || error instanceof SettingsError || error instanceof BoardError ? error.message : "the tool stopped on an unexpected error";
+}
 // src/board/registry.ts
 const ownersVariable = "WORKBENCH_BOARD_OWNERS";
+const refsVariable = "WORKBENCH_BOARD_SETTINGS_REFS";
 const settingsTokenVariable = "GITHUB_TOKEN";
-const sourceOf = (owner) => `${owner}/${settingsRepo}/${settingsPath}`;
+const entriesOf = (variable) => (process.env[variable] ?? "").split(/[\s,]+/).filter((entry) => entry !== "");
 function namedOwners() {
-	const owners = (process.env[ownersVariable] ?? "").split(/[\s,]+/).filter((entry) => entry !== "");
+	const owners = entriesOf(ownersVariable);
 	const problems = owners.flatMap((entry, index) => login.safeParse(entry).success ? [] : [`entry ${index + 1}: expected a GitHub user or organization login`]);
 	if (problems.length > 0) throw new SettingsError(ownersVariable, problems);
 	return owners;
 }
-function boardsIn(owner, settings) {
+function namedRefs() {
+	const refs = /* @__PURE__ */ new Map();
+	const problems = entriesOf(refsVariable).flatMap((entry, index) => {
+		const at = entry.indexOf("=");
+		const owner = entry.slice(0, at).toLowerCase();
+		const ref = entry.slice(at + 1);
+		const problem = at < 0 || !login.safeParse(owner).success ? "expected owner=ref, with a GitHub user or organization login" : refProblem(ref) ?? (refs.has(owner) ? "names an owner a second time" : void 0);
+		if (problem !== void 0) return [`entry ${index + 1}: ${problem}`];
+		refs.set(owner, ref);
+		return [];
+	});
+	if (problems.length > 0) throw new SettingsError(refsVariable, problems);
+	return refs;
+}
+function boardsIn({ settings, source }) {
 	if (settings === null) return [];
 	return settings.boards.map((config) => ({
 		owner: config.owner,
 		number: config.project,
 		config,
 		settings,
-		source: sourceOf(owner)
+		source
 	}));
 }
-function createBoardRegistry(client) {
+function createBoardRegistry(client, settingsRefs) {
 	const reader = githubFileReader(client.forToken("the settings reader", {
 		mode: "token",
 		env: settingsTokenVariable
 	}));
 	const loaded = /* @__PURE__ */ new Map();
-	const load = (owner) => remember(loaded, owner.toLowerCase(), () => loadSettingsFromGitHub(owner, reader));
+	const refs = Promise.resolve().then(() => settingsRefs ?? namedRefs());
+	refs.catch(() => {});
+	const load = (owner) => remember(loaded, owner.toLowerCase(), async () => {
+		const ref = (await refs).get(owner.toLowerCase());
+		const source = settingsSource(owner, ref);
+		try {
+			return {
+				settings: await loadSettingsFromGitHub(owner, reader, ref),
+				source
+			};
+		} catch (error) {
+			if (ref === void 0 || error instanceof SettingsError) throw error;
+			throw new GitHubError(`${source}: ${safeMessage(error)}`, error instanceof GitHubError ? error.status : void 0);
+		}
+	});
 	const named = Promise.resolve().then(() => {
 		const owners = namedOwners();
 		for (const owner of owners) load(owner);
@@ -12970,11 +13019,11 @@ function createBoardRegistry(client) {
 		async boardFor(repository) {
 			if (!repo.safeParse(repository).success) throw new BoardError("the repository is not owner/name");
 			const owner = repository.split("/")[0] ?? "";
-			return boardsIn(owner, await load(owner)).find((board) => servesRepo(board, repository)) ?? null;
+			return boardsIn(await load(owner)).find((board) => servesRepo(board, repository)) ?? null;
 		},
 		async ownerBoards(owner) {
 			if (!login.safeParse(owner).success) throw new BoardError("the owner is not a GitHub login");
-			return boardsIn(owner, await load(owner));
+			return boardsIn(await load(owner));
 		},
 		async loadedBoards() {
 			const required = new Set((await named).map((owner) => owner.toLowerCase()));
@@ -12988,11 +13037,11 @@ function createBoardRegistry(client) {
 					owner,
 					error: result.reason
 				});
-				else if (result.value === null && required.has(owner)) failures.push({
+				else if (result.value.settings === null && required.has(owner)) failures.push({
 					owner,
-					error: new SettingsError(sourceOf(owner), ["the file does not exist"])
+					error: new SettingsError(result.value.source, ["the file does not exist"])
 				});
-				else boards.push(...boardsIn(owner, result.value));
+				else boards.push(...boardsIn(result.value));
 			});
 			return {
 				boards,
@@ -13450,11 +13499,6 @@ async function addToProject(github, projectId, contentId) {
 }
 async function addToBoard(github, board, contentId) {
 	return addToProject(github, await projectIdOf(github, board), contentId);
-}
-// src/tools/respond.ts
-function safeMessage(error) {
-	if (error instanceof CredentialError) return error.role === void 0 ? `the credentials of ${error.identity} are not available` : `the identity of the ${error.role} role is not available`;
-	return error instanceof GitHubError || error instanceof SettingsError || error instanceof BoardError ? error.message : "the tool stopped on an unexpected error";
 }
 // src/action/flare-api.ts
 const flareOrigin = "https://flareapp.io";
@@ -14109,15 +14153,18 @@ async function runAction() {
 		log(`workbench-board: no chore is named ${unknown.join(", ")}. The chores are ${Object.keys(chores).join(", ")}.`);
 		return 1;
 	}
+	const ref = input("SETTINGS-REF");
 	const client = createGitHubClient();
 	let run;
 	try {
-		const boards = await createBoardRegistry(client).ownerBoards(owner);
-		const settings = boards[0]?.settings;
-		if (settings === void 0) {
+		const boards = await createBoardRegistry(client, new Map(ref === "" ? [] : [[owner.toLowerCase(), ref]])).ownerBoards(owner);
+		const first = boards[0];
+		if (first === void 0) {
 			log(`workbench-board: ${owner} has no ${settingsPath} in its ${settingsRepo} repository`);
 			return 1;
 		}
+		const { settings } = first;
+		if (ref !== "") log(`workbench-board: read the settings from ${first.source}`);
 		run = {
 			boards,
 			settings,

@@ -36,17 +36,24 @@ export async function runAction(): Promise<number> {
 		return 1;
 	}
 
+	const ref = input("SETTINGS-REF");
 	const client = createGitHubClient();
 	let run: Parameters<Chore>[0];
 	try {
-		const boards = await createBoardRegistry(client).ownerBoards(owner);
-		const settings = boards[0]?.settings;
-		if (settings === undefined) {
+		const boards = await createBoardRegistry(
+			client,
+			new Map(ref === "" ? [] : [[owner.toLowerCase(), ref]]),
+		).ownerBoards(owner);
+		const first = boards[0];
+		if (first === undefined) {
 			log(
 				`workbench-board: ${owner} has no ${settingsPath} in its ${settingsRepo} repository`,
 			);
 			return 1;
 		}
+		const { settings } = first;
+		if (ref !== "")
+			log(`workbench-board: read the settings from ${first.source}`);
 		run = {
 			boards,
 			settings,

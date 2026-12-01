@@ -110,6 +110,15 @@ Rules the loader enforces:
 - A role's fallback is a token identity. It is used for any owner where the App is not installed. An App cannot reach a user-owned board, so when a board is user-owned, every role with an App identity needs a fallback.
 - An identity names where a secret comes from, never the secret. A file that holds anything like a token or a private key is refused, and the error does not repeat it.
 
+### Verify settings before merging
+
+To try a settings change live before it is merged, point an owner at a branch, tag or commit of its `.github` repository instead of the default branch.
+
+- **Server:** set `WORKBENCH_BOARD_SETTINGS_REFS` to `owner=ref` entries, separated by commas or spaces, such as `acme=settings-change`. Each owner named there is read at its ref. Every other owner is read at its default branch.
+- **Action:** set the `settings-ref` input.
+- **What the answers show:** `describe_board`, and every settings error, give such an owner's settings as `<owner>/.github/.workbench-board.yml at ref <ref>`, so a previewed file is never taken for the live one.
+- **Rules:** a previewed file governs only its own owner, as the live one does. When the ref or the file at it does not exist, loading fails rather than reading no board. A ref that looks like a token or another secret is refused, and the error does not repeat it. A full 40 or 64 character commit SHA is accepted, and the answers show it.
+
 ## GitHub access
 
 A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anything but empty, `0` or `false`. Any other run is a local run.
@@ -309,6 +318,7 @@ Inputs:
 - `owner` is the GitHub login whose `.github` repository holds the settings.
 - `chores` names the chores to run, separated by commas or spaces. It runs all three by default.
 - `flare-token` is a Flare personal access token with the read scope. When the settings map a Flare project, the `flare` chore fails without it.
+- `settings-ref` is a branch, tag or commit of the owner's `.github` repository to read the settings from, to verify them before they are merged. The run then prints which ref it read. It reads the default branch by default. See [Verify settings before merging](#verify-settings-before-merging).
 
 The settings name each identity's environment variable, and the workflow sets each one from an Actions secret. The settings reader reads `GITHUB_TOKEN`. No output names a secret, or the environment variable or input that holds one. Flare's own error messages are never shown, only its status code.
 

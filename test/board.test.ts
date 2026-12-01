@@ -71,6 +71,7 @@ function fake(
 		"BUILD_TOKEN",
 		"REVIEW_TOKEN",
 		"WORKBENCH_BOARD_OWNERS",
+		"WORKBENCH_BOARD_SETTINGS_REFS",
 	]) {
 		vi.stubEnv(name, undefined);
 	}
@@ -532,6 +533,169 @@ describe("settings loading", () => {
 			"WORKBENCH_BOARD_OWNERS is not valid settings:\n- entry 2: expected a GitHub user or organization login",
 		);
 		expectNoSecret(result.text);
+	});
+
+	const atRef =
+		(ref: string, text: string): Route =>
+		(entry) =>
+			entry.search === `?${new URLSearchParams({ ref })}`
+				? contents(text)
+				: { status: 404, body: { message: "Not Found" } };
+
+	it("reads a previewed owner's settings at its ref, and other owners' at the default branch", async () => {
+		const { calls } = fake({
+			env: {
+				...ciEnv,
+				WORKBENCH_BOARD_OWNERS: "acme globex",
+				WORKBENCH_BOARD_SETTINGS_REFS: "ACME=preview/settings",
+			},
+			rest: {
+				[settingsRoute("acme")]: atRef(
+					"preview/settings",
+					settingsFile(acmeBoard),
+				),
+				[settingsRoute("globex")]: contents(settingsFile(globexBoard)),
+			},
+		});
+
+		const result = await call("describe_board");
+
+		expect(
+			calls
+				.filter((entry) => entry.path.endsWith(".workbench-board.yml"))
+				.map((entry) => `${entry.path}${entry.search}`),
+		).toEqual([
+			"/repos/acme/.github/contents/.workbench-board.yml?ref=preview%2Fsettings",
+			"/repos/globex/.github/contents/.workbench-board.yml",
+		]);
+		expect(
+			result
+				.json()
+				.boards.map((board: { owner: string; settings: string }) => [
+					board.owner,
+					board.settings,
+				]),
+		).toEqual([
+			["acme", "acme/.github/.workbench-board.yml at ref preview/settings"],
+			["globex", "globex/.github/.workbench-board.yml"],
+		]);
+	});
+
+	it("names the ref when a previewed owner's settings do not load", async () => {
+		fake({
+			env: {
+				...ciEnv,
+				WORKBENCH_BOARD_OWNERS: "acme globex",
+				WORKBENCH_BOARD_SETTINGS_REFS: "globex=preview",
+			},
+			rest: {
+				[settingsRoute("acme")]: contents(settingsFile(acmeBoard)),
+				[settingsRoute("globex")]: atRef("preview", "boards: []\n"),
+			},
+			graphql: { BoardItems: page([]) },
+		});
+
+		const result = await call("list_items", { role: "watson" });
+
+		expect(result.json().settings_errors).toEqual([
+			{
+				owner: "globex",
+				error: expect.stringMatching(
+					/^globex\/\.github\/\.workbench-board\.yml at ref preview is not valid settings:\n- boards: /,
+				),
+			},
+		]);
+	});
+
+	it.each([
+		[403, "Forbidden"],
+		[502, "Bad Gateway"],
+	])(
+		"names the ref when a previewed read fails with %i",
+		async (status, message) => {
+			fake({
+				env: {
+					...ciEnv,
+					WORKBENCH_BOARD_OWNERS: "acme globex",
+					WORKBENCH_BOARD_SETTINGS_REFS: "acme=preview",
+				},
+				rest: {
+					[settingsRoute("acme")]: { status, body: { message } },
+					[settingsRoute("globex")]: contents(settingsFile(globexBoard)),
+				},
+				graphql: { BoardItems: page([]) },
+			});
+
+			const listed = await call("list_items", { role: "watson" });
+			const described = await call("describe_board", { owner: "acme" });
+
+			const expected = `acme/.github/.workbench-board.yml at ref preview: GET /repos/acme/.github/contents/.workbench-board.yml failed with ${status}: ${message}`;
+			expect(listed.json().settings_errors).toEqual([
+				{ owner: "acme", error: expected },
+			]);
+			expect(described.isError).toBe(true);
+			expect(described.text).toBe(expected);
+		},
+	);
+
+	it("refuses a previewed owner whose ref holds no settings file, rather than reading no board", async () => {
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_SETTINGS_REFS: "acme=gone" },
+			rest: {
+				[settingsRoute("acme")]: atRef("main", settingsFile(acmeBoard)),
+			},
+		});
+
+		const result = await call("describe_board", { repo: "acme/api" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"acme/.github/.workbench-board.yml at ref gone is not valid settings:\n- the ref or the file does not exist",
+		);
+	});
+
+	it("keeps a previewed file to its own owner", async () => {
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_SETTINGS_REFS: "evil=preview" },
+			rest: { [settingsRoute("evil")]: atRef("preview", hostile) },
+		});
+
+		const result = await call("get_item", { item: "evil/x#1", role: "watson" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			[
+				"evil/.github/.workbench-board.yml at ref preview is not valid settings:",
+				"- boards[0].owner: the board must belong to evil, whose .github repository holds this file",
+				"- boards[0].repos[1]: the repository must belong to evil, whose .github repository holds this file",
+			].join("\n"),
+		);
+	});
+
+	it("refuses each bad ref entry in the environment without repeating it, and loads no owner", async () => {
+		const { calls } = fake({
+			env: {
+				...ciEnv,
+				WORKBENCH_BOARD_SETTINGS_REFS: `acme=main,globex,=main,ACME=dev,initech=a..b,umbrella=${buildToken}`,
+			},
+			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
+		});
+
+		const result = await call("describe_board", { repo: "acme/api" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			[
+				"WORKBENCH_BOARD_SETTINGS_REFS is not valid settings:",
+				"- entry 2: expected owner=ref, with a GitHub user or organization login",
+				"- entry 3: expected owner=ref, with a GitHub user or organization login",
+				"- entry 4: names an owner a second time",
+				"- entry 5: expected a branch, tag or commit of a .github repository",
+				"- entry 6: holds what looks like a GitHub token",
+			].join("\n"),
+		);
+		expectNoSecret(result.text);
+		expect(calls).toEqual([]);
 	});
 
 	const hostile = settingsFile(

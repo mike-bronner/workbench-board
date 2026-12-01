@@ -11,6 +11,9 @@ inputs:
   flare-token:
     description: A Flare personal access token with the read scope. Pass it from an Actions secret.
     required: false
+  settings-ref:
+    description: A branch, tag or commit of the owner's .github repository to read the settings from, to verify them before they are merged. The default branch by default.
+    required: false
 runs:
   using: node24
   main: action/index.js

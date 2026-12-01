@@ -117,6 +117,7 @@ function fake(
 		INPUT_OWNER: "acme",
 		INPUT_CHORES: undefined,
 		"INPUT_FLARE-TOKEN": flareToken,
+		"INPUT_SETTINGS-REF": undefined,
 		CI: undefined,
 		WORKBENCH_BOARD_OWNERS: undefined,
 		...options.env,
@@ -268,6 +269,41 @@ describe("the action runner", () => {
 		expect(calls[0]?.headers.get("authorization")).toBe(
 			`Bearer ${settingsToken}`,
 		);
+		expect(calls[0]?.query.has("ref")).toBe(false);
+	});
+
+	it("reads the settings at the settings-ref input, and says so", async () => {
+		const { calls } = fake({
+			env: { INPUT_CHORES: "flare", "INPUT_SETTINGS-REF": "preview/settings" },
+			settings: settingsFile(""),
+		});
+
+		expect(await runAction()).toBe(0);
+		expect(calls[0]?.query.get("ref")).toBe("preview/settings");
+		expect(printed().split("\n")[0]).toBe(
+			"workbench-board: read the settings from acme/.github/.workbench-board.yml at ref preview/settings",
+		);
+	});
+
+	it("fails, naming the ref, when the settings-ref holds no settings file", async () => {
+		fake({ env: { "INPUT_SETTINGS-REF": "gone" }, settings: null });
+
+		expect(await runAction()).toBe(1);
+		expect(printed()).toBe(
+			"workbench-board: acme/.github/.workbench-board.yml at ref gone is not valid settings:\n- the ref or the file does not exist\n",
+		);
+	});
+
+	it("refuses a settings-ref that looks like a secret without reading or repeating it", async () => {
+		const { calls } = fake({
+			env: { "INPUT_SETTINGS-REF": `ghp_${"Q9".repeat(18)}` },
+		});
+
+		expect(await runAction()).toBe(1);
+		expect(printed()).toBe(
+			"workbench-board: settings is not valid settings:\n- ref: holds what looks like a GitHub token\n",
+		);
+		expect(calls).toEqual([]);
 	});
 
 	it("fails when the settings name no triage role", async () => {
@@ -1464,6 +1500,7 @@ describe("the committed action bundle", () => {
 			"owner",
 			"chores",
 			"flare-token",
+			"settings-ref",
 		]);
 	});
 

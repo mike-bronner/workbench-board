@@ -69,6 +69,7 @@ function fake(
 		"GITHUB_TOKEN",
 		"BUILD_TOKEN",
 		"WORKBENCH_BOARD_OWNERS",
+		"WORKBENCH_BOARD_SETTINGS_REFS",
 	]) {
 		vi.stubEnv(name, undefined);
 	}

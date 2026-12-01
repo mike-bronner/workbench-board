@@ -1330,6 +1330,9 @@ describe("githubFileReader", () => {
 		expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
 			dotFile,
 		]);
+		expect(calls[0]?.url).toBe(
+			"https://api.github.com/repos/acme/.github/contents/.workbench-board.yml",
+		);
 		expect(authOf(calls[0])).toBe(envBuild);
 	});
 
@@ -1367,6 +1370,42 @@ describe("githubFileReader", () => {
 				.message,
 		).toBe(
 			"acme/.github/.workbench-board.yml is not a file GitHub returns whole",
+		);
+	});
+
+	it("reads the file at a named ref, encoded as a query", async () => {
+		const { reader, calls } = readerClient({
+			[dotFile]: {
+				status: 200,
+				body: {
+					type: "file",
+					encoding: "base64",
+					content: Buffer.from(acmeOnly).toString("base64"),
+				},
+			},
+		});
+
+		expect(await loadSettingsFromGitHub("acme", reader, "preview/a+b")).toEqual(
+			acmeSettings,
+		);
+		expect(calls.map((call) => call.url)).toEqual([
+			"https://api.github.com/repos/acme/.github/contents/.workbench-board.yml?ref=preview%2Fa%2Bb",
+		]);
+	});
+
+	it("names the ref when the file at it is not one GitHub returns whole", async () => {
+		const { reader } = readerClient({
+			[dotFile]: { status: 200, body: [{ type: "file", name: "a" }] },
+		});
+
+		expect(
+			(
+				await caught(
+					reader.readFile("acme", ".github", ".workbench-board.yml", "preview"),
+				)
+			).message,
+		).toBe(
+			"acme/.github/.workbench-board.yml at ref preview is not a file GitHub returns whole",
 		);
 	});
 

@@ -1,15 +1,18 @@
 import { type GitHubClient, remember } from "../github/client.js";
 import { githubFileReader } from "../github/file-reader.js";
+import { GitHubError } from "../github/http.js";
 import {
 	loadSettingsFromGitHub,
+	refProblem,
 	SettingsError,
-	settingsPath,
-	settingsRepo,
+	settingsSource,
 } from "../settings/load.js";
 import { login, repo, type Settings } from "../settings/schema.js";
+import { safeMessage } from "../tools/respond.js";
 import { type Board, BoardError, servesRepo } from "./model.js";
 
 const ownersVariable = "WORKBENCH_BOARD_OWNERS";
+const refsVariable = "WORKBENCH_BOARD_SETTINGS_REFS";
 const settingsTokenVariable = "GITHUB_TOKEN";
 
 export interface LoadFailure {
@@ -25,12 +28,16 @@ export interface BoardRegistry {
 
 export const noBoardLoaded = `no board is loaded yet. Pass an owner, or set ${ownersVariable} to the owners whose settings to load.`;
 
-const sourceOf = (owner: string) => `${owner}/${settingsRepo}/${settingsPath}`;
+interface Loaded {
+	settings: Settings | null;
+	source: string;
+}
+
+const entriesOf = (variable: string) =>
+	(process.env[variable] ?? "").split(/[\s,]+/).filter((entry) => entry !== "");
 
 function namedOwners(): string[] {
-	const owners = (process.env[ownersVariable] ?? "")
-		.split(/[\s,]+/)
-		.filter((entry) => entry !== "");
+	const owners = entriesOf(ownersVariable);
 	const problems = owners.flatMap((entry, index) =>
 		login.safeParse(entry).success
 			? []
@@ -40,30 +47,67 @@ function namedOwners(): string[] {
 	return owners;
 }
 
-function boardsIn(owner: string, settings: Settings | null): Board[] {
+function namedRefs(): Map<string, string> {
+	const refs = new Map<string, string>();
+	const problems = entriesOf(refsVariable).flatMap((entry, index) => {
+		const at = entry.indexOf("=");
+		const owner = entry.slice(0, at).toLowerCase();
+		const ref = entry.slice(at + 1);
+		const problem =
+			at < 0 || !login.safeParse(owner).success
+				? "expected owner=ref, with a GitHub user or organization login"
+				: (refProblem(ref) ??
+					(refs.has(owner) ? "names an owner a second time" : undefined));
+		if (problem !== undefined) return [`entry ${index + 1}: ${problem}`];
+		refs.set(owner, ref);
+		return [];
+	});
+	if (problems.length > 0) throw new SettingsError(refsVariable, problems);
+	return refs;
+}
+
+function boardsIn({ settings, source }: Loaded): Board[] {
 	if (settings === null) return [];
 	return settings.boards.map((config) => ({
 		owner: config.owner,
 		number: config.project,
 		config,
 		settings,
-		source: sourceOf(owner),
+		source,
 	}));
 }
 
-export function createBoardRegistry(client: GitHubClient): BoardRegistry {
+export function createBoardRegistry(
+	client: GitHubClient,
+	settingsRefs?: Map<string, string>,
+): BoardRegistry {
 	const reader = githubFileReader(
 		client.forToken("the settings reader", {
 			mode: "token",
 			env: settingsTokenVariable,
 		}),
 	);
-	const loaded = new Map<string, Promise<Settings | null>>();
+	const loaded = new Map<string, Promise<Loaded>>();
+	const refs = Promise.resolve().then(() => settingsRefs ?? namedRefs());
+	refs.catch(() => {});
 
 	const load = (owner: string) =>
-		remember(loaded, owner.toLowerCase(), () =>
-			loadSettingsFromGitHub(owner, reader),
-		);
+		remember(loaded, owner.toLowerCase(), async () => {
+			const ref = (await refs).get(owner.toLowerCase());
+			const source = settingsSource(owner, ref);
+			try {
+				return {
+					settings: await loadSettingsFromGitHub(owner, reader, ref),
+					source,
+				};
+			} catch (error) {
+				if (ref === undefined || error instanceof SettingsError) throw error;
+				throw new GitHubError(
+					`${source}: ${safeMessage(error)}`,
+					error instanceof GitHubError ? error.status : undefined,
+				);
+			}
+		});
 
 	const named = Promise.resolve().then(() => {
 		const owners = namedOwners();
@@ -79,7 +123,7 @@ export function createBoardRegistry(client: GitHubClient): BoardRegistry {
 			}
 			const owner = repository.split("/")[0] ?? "";
 			return (
-				boardsIn(owner, await load(owner)).find((board) =>
+				boardsIn(await load(owner)).find((board) =>
 					servesRepo(board, repository),
 				) ?? null
 			);
@@ -89,7 +133,7 @@ export function createBoardRegistry(client: GitHubClient): BoardRegistry {
 			if (!login.safeParse(owner).success) {
 				throw new BoardError("the owner is not a GitHub login");
 			}
-			return boardsIn(owner, await load(owner));
+			return boardsIn(await load(owner));
 		},
 
 		async loadedBoards() {
@@ -104,15 +148,15 @@ export function createBoardRegistry(client: GitHubClient): BoardRegistry {
 				const owner = owners[index] ?? "";
 				if (result.status === "rejected") {
 					failures.push({ owner, error: result.reason });
-				} else if (result.value === null && required.has(owner)) {
+				} else if (result.value.settings === null && required.has(owner)) {
 					failures.push({
 						owner,
-						error: new SettingsError(sourceOf(owner), [
+						error: new SettingsError(result.value.source, [
 							"the file does not exist",
 						]),
 					});
 				} else {
-					boards.push(...boardsIn(owner, result.value));
+					boards.push(...boardsIn(result.value));
 				}
 			});
 			return { boards, failures };

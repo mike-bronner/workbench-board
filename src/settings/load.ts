@@ -7,8 +7,28 @@ export const settingsRepo = ".github";
 export const settingsPath = ".workbench-board.yml";
 
 export interface GitHubFileReader {
-	readFile(owner: string, repo: string, path: string): Promise<string | null>;
+	readFile(
+		owner: string,
+		repo: string,
+		path: string,
+		ref?: string,
+	): Promise<string | null>;
 }
+
+const refShape = /^(?!.*\.\.)(?!.*@\{)[^\s\p{Cc}\p{Cf}~^:?*[\\]{1,255}$/u;
+const commitId = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export function refProblem(ref: string): string | undefined {
+	if (!refShape.test(ref)) {
+		return `expected a branch, tag or commit of a ${settingsRepo} repository`;
+	}
+	if (commitId.test(ref)) return undefined;
+	const kind = secretKinds(ref)[0];
+	return kind === undefined ? undefined : `holds what looks like ${kind}`;
+}
+
+export const settingsSource = (owner: string, ref?: string) =>
+	`${owner}/${settingsRepo}/${settingsPath}${ref === undefined ? "" : ` at ref ${ref}`}`;
 
 export class SettingsError extends Error {
 	constructor(
@@ -154,15 +174,23 @@ function ownershipProblems(owner: string, settings: Settings): string[] {
 export async function loadSettingsFromGitHub(
 	owner: string,
 	reader: GitHubFileReader,
+	ref?: string,
 ): Promise<Settings | null> {
 	if (!login.safeParse(owner).success) {
 		throw new SettingsError("settings", [
 			"owner: expected a GitHub user or organization login",
 		]);
 	}
-	const source = `${owner}/${settingsRepo}/${settingsPath}`;
-	const text = await reader.readFile(owner, settingsRepo, settingsPath);
-	if (text === null) return null;
+	const badRef = ref === undefined ? undefined : refProblem(ref);
+	if (badRef !== undefined) {
+		throw new SettingsError("settings", [`ref: ${badRef}`]);
+	}
+	const source = settingsSource(owner, ref);
+	const text = await reader.readFile(owner, settingsRepo, settingsPath, ref);
+	if (text === null) {
+		if (ref === undefined) return null;
+		throw new SettingsError(source, ["the ref or the file does not exist"]);
+	}
 	const settings = parseSettings(text, source);
 	const problems = ownershipProblems(owner, settings);
 	if (problems.length > 0) throw new SettingsError(source, problems);
