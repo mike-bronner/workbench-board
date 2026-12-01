@@ -5646,6 +5646,7 @@ const role$1 = strictObject({
 	]),
 	identity: name$1,
 	fallback: name$1.optional(),
+	lane: array(name$1).min(1, { error: "name at least one state, or leave lane out" }).optional(),
 	transitions: array(strictObject({
 		from: name$1,
 		to: name$1
@@ -5725,6 +5726,14 @@ const settingsSchema = strictObject({
 			roleName,
 			"fallback"
 		], "name a token identity, because an App cannot reach a user-owned board");
+		entry.lane?.forEach((state, index) => {
+			if (!states.has(state)) issue([
+				"roles",
+				roleName,
+				"lane",
+				index
+			], "no board maps this state");
+		});
 		entry.transitions.forEach((transition, index) => {
 			for (const end of ["from", "to"]) if (!states.has(transition[end])) issue([
 				"roles",

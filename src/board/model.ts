@@ -82,14 +82,17 @@ export function stateNamed(board: Board, name: string): string | null {
 	);
 }
 
+const roleOf = (settings: Settings, role: string) =>
+	Object.hasOwn(settings.roles, role) ? settings.roles[role] : undefined;
+
 const transitionsOf = (settings: Settings, role: string) =>
-	(Object.hasOwn(settings.roles, role) ? settings.roles[role] : undefined)
-		?.transitions ?? [];
+	roleOf(settings, role)?.transitions ?? [];
 
 export function laneOf(settings: Settings, role: string): string[] {
 	return [
 		...new Set(
-			transitionsOf(settings, role).map((transition) => transition.from),
+			roleOf(settings, role)?.lane ??
+				transitionsOf(settings, role).map((transition) => transition.from),
 		),
 	];
 }

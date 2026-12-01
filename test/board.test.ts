@@ -196,6 +196,25 @@ const soloBoard = `
 const settingsFile = (...boards: string[]) =>
 	`boards:${boards.join("")}\n${roles}`;
 
+const withWatsonLane = (text: string, lane: string) =>
+	text.replace(
+		"    identity: build-token\n    transitions:\n      - from: backlog\n",
+		`    identity: build-token\n    lane: ${lane}\n    transitions:\n      - from: backlog\n`,
+	);
+
+const approvedFile = (lane?: string) => {
+	const file = settingsFile(
+		acmeBoard.replace(
+			"      done: Done",
+			"      approved: Approved\n      done: Done",
+		),
+	).replace(
+		"      - from: development\n        to: review\n",
+		"      - from: development\n        to: review\n      - from: approved\n        to: review\n",
+	);
+	return lane === undefined ? file : withWatsonLane(file, lane);
+};
+
 const contents = (text: string): Reply => ({
 	status: 200,
 	body: {
@@ -1269,6 +1288,24 @@ describe("list_items", () => {
 		]);
 	});
 
+	it("lists a role's named lane instead of its transitions' from-states, per board", async () => {
+		fake({
+			...routes(),
+			rest: {
+				[settingsRoute("acme")]: contents(
+					withWatsonLane(settingsFile(acmeBoard), "[development]"),
+				),
+				[settingsRoute("globex")]: contents(settingsFile(globexBoard)),
+			},
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme globex" },
+		});
+
+		expect(keys(await list({ lane: "watson" }))).toEqual([
+			"globex/portal#10",
+			"acme/api#1",
+		]);
+	});
+
 	it("counts an item with no Status as the first state the file lists, by state and by lane", async () => {
 		fake({
 			...routes(),
@@ -1644,6 +1681,36 @@ describe("describe_board", () => {
 		expectNoSecret(result.text);
 	});
 
+	it("describes a role's named lane, apart from the states its transitions start from", async () => {
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+			rest: {
+				[settingsRoute("acme")]: contents(
+					approvedFile("[backlog, development]"),
+				),
+				"GET /user": userRoute,
+			},
+		});
+
+		const result = await call("describe_board");
+
+		const roles = result.json().boards[0].roles;
+		expect(
+			roles.map((role: { name: string; lane: string[] }) => [
+				role.name,
+				role.lane,
+			]),
+		).toEqual([
+			["lestrade", ["triage"]],
+			["watson", ["backlog", "development"]],
+			["holmes", ["review"]],
+		]);
+		expect(roles[1].transitions).toContainEqual({
+			from: "approved",
+			to: "review",
+		});
+	});
+
 	it("names an App's bot login, and a role it cannot resolve, without secrets", async () => {
 		const { generateKeyPairSync } = await import("node:crypto");
 		const pem = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -1877,6 +1944,7 @@ describe("write tools", () => {
 		beforeWrite: (
 			variables: Record<string, unknown>,
 		) => Promise<Reply | undefined> | Reply | undefined = () => undefined,
+		settings = settingsFile(acmeBoard),
 	) {
 		const values = { ...initial };
 		const written = (key: string): Reply => ({
@@ -1898,7 +1966,7 @@ describe("write tools", () => {
 							],
 			);
 		const { calls } = fake({
-			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
+			rest: { [settingsRoute("acme")]: contents(settings) },
 			graphql: {
 				ResolveItem: ({ variables = {} }) =>
 					variables.number !== 7
@@ -2511,6 +2579,30 @@ describe("write tools", () => {
 				}),
 			]);
 			expect(values.Status).toBe("In progress");
+		});
+
+		it("allows a move from a state outside the role's named lane", async () => {
+			const { values } = board(
+				{ Status: "Approved" },
+				writeCatalog(undefined, [...columns, "Approved"]),
+				undefined,
+				approvedFile("[backlog, development]"),
+			);
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "review",
+			});
+
+			expect(result.json()).toEqual({
+				moved: true,
+				item: "acme/api#7",
+				from: "approved",
+				to: "review",
+				status: "In review",
+			});
+			expect(values.Status).toBe("In review");
 		});
 
 		it("takes the board's column name in any case", async () => {
@@ -5476,6 +5568,42 @@ describe("next_items", () => {
 
 		expect(keys(picked)).toEqual(["acme/api#4", "acme/api#3"]);
 		expect(enriched(calls).sort()).toEqual(["b", "d"]);
+	});
+
+	const approvedEntries = [
+		{ id: "ap", status: "Approved", content: issue("acme/api", 1) },
+		backlog("b", 2),
+		{ id: "d", status: "In progress", content: issue("acme/api", 3) },
+	];
+
+	function approvedBoard(settings: string) {
+		return fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+			rest: { [settingsRoute("acme")]: contents(settings) },
+			graphql: {
+				LaneItems: lanePage(approvedEntries),
+				PickEnrichment: enrichment(),
+			},
+		});
+	}
+
+	it("never picks a state outside a named lane, though a transition starts there", async () => {
+		const { calls } = approvedBoard(approvedFile("[backlog, development]"));
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["acme/api#3", "acme/api#2"]);
+		expect(enriched(calls).sort()).toEqual(["b", "d"]);
+	});
+
+	it("picks from every transition's from-state when no lane is named", async () => {
+		approvedBoard(approvedFile());
+
+		expect(keys(await pick({ limit: 25 }))).toEqual([
+			"acme/api#1",
+			"acme/api#3",
+			"acme/api#2",
+		]);
 	});
 
 	it("counts an item with no Status as the first state, in a lane that starts there", async () => {

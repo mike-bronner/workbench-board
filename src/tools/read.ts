@@ -56,7 +56,9 @@ const listInput = z.object({
 		.describe("Logical states to list, such as development."),
 	lane: name
 		.optional()
-		.describe("A role whose lane, its from-states, to list."),
+		.describe(
+			"A role whose lane to list: the states its lane names, or else the states its transitions start from.",
+		),
 	status: z
 		.array(z.string().max(200).nullable())
 		.optional()

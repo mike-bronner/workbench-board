@@ -53,6 +53,10 @@ const role = z.strictObject({
 	kind: z.enum(["triage", "build", "review"]),
 	identity: name,
 	fallback: name.optional(),
+	lane: z
+		.array(name)
+		.min(1, { error: "name at least one state, or leave lane out" })
+		.optional(),
 	transitions: z.array(z.strictObject({ from: name, to: name })),
 });
 
@@ -154,6 +158,15 @@ export const settingsSchema = z
 						"name a token identity, because an App cannot reach a user-owned board",
 					);
 				}
+
+				entry.lane?.forEach((state, index) => {
+					if (!states.has(state)) {
+						issue(
+							["roles", roleName, "lane", index],
+							"no board maps this state",
+						);
+					}
+				});
 
 				entry.transitions.forEach((transition, index) => {
 					for (const end of ["from", "to"] as const) {

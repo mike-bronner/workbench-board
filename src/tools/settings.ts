@@ -1,11 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { BoardError, same } from "../board/model.js";
+import { BoardError, laneOf, same } from "../board/model.js";
 import { surveyBoard } from "../board/survey.js";
 import { settingsRepo } from "../settings/load.js";
 import { buildProposal, checkProposal } from "../settings/propose.js";
 import { openSettingsPullRequest } from "../settings/pull-request.js";
-import { login, repo } from "../settings/schema.js";
+import { login, repo, type Settings } from "../settings/schema.js";
 import type { ToolContext } from "./read.js";
 import { answer } from "./respond.js";
 import { loginInput, setupApi } from "./setup.js";
@@ -74,6 +74,11 @@ const quoted = (names: string[]) =>
 const plural = (count: number, one: string, many: string) =>
 	count === 1 ? one : many;
 
+const lanesOf = (settings: Settings) =>
+	Object.fromEntries(
+		Object.keys(settings.roles).map((role) => [role, laneOf(settings, role)]),
+	);
+
 async function proposeSettings(
 	{ client }: ToolContext,
 	input: z.output<typeof proposeInput>,
@@ -86,10 +91,11 @@ async function proposeSettings(
 				"pass either a proposal to check, or the board inputs to build one, not both",
 			);
 		}
-		const { file, needed } = await checkProposal(ownerName, edited);
+		const { file, needed, settings } = await checkProposal(ownerName, edited);
 		return {
 			owner: ownerName,
 			inputs_needed: needed,
+			lanes: lanesOf(settings),
 			proposal: edited,
 			file,
 			next: nextStep,
@@ -138,7 +144,10 @@ async function proposeSettings(
 		buildAppId: input.build_app_id,
 		reviewAppId: input.review_app_id,
 	});
-	const { file, needed } = await checkProposal(ownerName, built.proposal);
+	const { file, needed, settings } = await checkProposal(
+		ownerName,
+		built.proposal,
+	);
 
 	const notes = [
 		...(survey.statusField === "missing"
@@ -204,6 +213,7 @@ async function proposeSettings(
 		other_owner_repos: survey.otherOwnerRepos,
 		all_items_read: survey.allItemsRead,
 		inputs_needed: needed,
+		lanes: lanesOf(settings),
 		notes,
 		proposal: built.proposal,
 		file,
@@ -233,7 +243,7 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 		"propose_settings",
 		{
 			description:
-				"Propose a settings file for an owner's board from what the board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
+				"Propose a settings file for an owner's board from what the board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles with each role's lane, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
 			inputSchema: proposeInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},

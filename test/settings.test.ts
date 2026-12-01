@@ -198,6 +198,17 @@ describe("parseSettings with a valid file", () => {
 		expect(settings.roles.watson?.fallback).toBeUndefined();
 	});
 
+	it("takes a role's lane of mapped states and leaves it out when the file does", () => {
+		const settings = parseSettings(
+			edited((doc) => {
+				doc.setIn(["roles", "watson", "lane"], ["backlog", "development"]);
+			}),
+		);
+
+		expect(settings.roles.watson?.lane).toEqual(["backlog", "development"]);
+		expect(settings.roles.holmes).not.toHaveProperty("lane");
+	});
+
 	it("makes the token login optional", () => {
 		const settings = parseSettings(
 			edited((doc) => {
@@ -711,6 +722,41 @@ describe("parseSettings across boards and roles", () => {
 		).toEqual([
 			"roles.watson.transitions[1].from: no board maps this state",
 			"roles.watson.transitions[1].to: no board maps this state",
+		]);
+	});
+
+	it("refuses a lane state no board maps", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["roles", "watson", "lane"], ["backlog", "approved"]);
+				}),
+			),
+		).toEqual(["roles.watson.lane[1]: no board maps this state"]);
+	});
+
+	it("refuses a lane state that one board maps and another does not", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "statuses", "approved"], "Approved");
+					doc.setIn(["roles", "watson", "lane"], ["approved"]);
+				}),
+			),
+		).toEqual([
+			'boards[1].statuses: map the state "approved", which another board maps',
+		]);
+	});
+
+	it("refuses an empty lane", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["roles", "watson", "lane"], []);
+				}),
+			),
+		).toEqual([
+			"roles.watson.lane: name at least one state, or leave lane out",
 		]);
 	});
 

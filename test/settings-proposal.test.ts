@@ -323,6 +323,11 @@ describe("propose_settings", () => {
 			staleAfterMinutes: 240,
 		});
 		expect(proposal.proposal.flare).toEqual({});
+		expect(proposal.lanes).toEqual({
+			lestrade: ["triage"],
+			watson: ["backlog", "development"],
+			holmes: ["review"],
+		});
 		expect(proposal.inputs_needed).toEqual([
 			"identities.build-app.appId",
 			"identities.review-app.appId",
@@ -614,6 +619,25 @@ describe("propose_settings", () => {
 			"Code review",
 		);
 		expect(calls).toEqual([]);
+	});
+
+	it("shows a lane an edited proposal names, beside the lanes its transitions give", async () => {
+		fake();
+		const edited = structuredClone(accepted);
+		Object.assign(edited.roles.watson, { lane: ["development"] });
+
+		const result = (
+			await call("propose_settings", { owner: "acme", proposal: edited })
+		).json();
+
+		expect(result.lanes).toEqual({
+			lestrade: ["triage"],
+			watson: ["development"],
+			holmes: ["review"],
+		});
+		expect(parseSettings(result.file).roles.watson?.lane).toEqual([
+			"development",
+		]);
 	});
 
 	it("refuses an invalid edited proposal with the loader's messages", async () => {
