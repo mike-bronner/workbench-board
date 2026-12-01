@@ -30,7 +30,7 @@ const name = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, {
 	error: "use lowercase letters, digits and hyphens, starting with a letter",
 });
 const role = name.describe("The role whose identity reads the board.");
-const owner = z
+export const owner = z
 	.string()
 	.max(39)
 	.describe("A board owner's GitHub login, to load and keep its boards only.");
@@ -164,7 +164,7 @@ async function getItem(
 
 const lower = (text: string) => text.toLowerCase();
 
-async function selectBoards(registry: BoardRegistry, owner?: string) {
+export async function selectBoards(registry: BoardRegistry, owner?: string) {
 	if (owner !== undefined) {
 		return { boards: await registry.ownerBoards(owner), unloaded: {} };
 	}

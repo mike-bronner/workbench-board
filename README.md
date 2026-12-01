@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers and closes duplicates. It has no next-item tool yet.
+This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers and closes duplicates.
 
 ## Run the server locally
 
@@ -104,7 +104,7 @@ A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anythi
 
 ## Tools
 
-**An item with no Status is in the first state.** An item whose Status is empty counts as the first logical state in its board's `statuses` map, in the order the settings file lists them. In the settings example above, that is `triage`. This holds for `get_item`, for `list_items` by state or lane, and for `move_item`. An item whose Status is set but maps to no logical state has no logical state.
+**An item with no Status is in the first state.** An item whose Status is empty counts as the first logical state in its board's `statuses` map, in the order the settings file lists them. In the settings example above, that is `triage`. This holds for `get_item`, for `list_items` by state or lane, for `next_items`, and for `move_item`. An item whose Status is set but maps to no logical state has no logical state.
 
 Every tool takes a `role`, and acts as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
 
@@ -134,6 +134,18 @@ An issue's acceptance criteria live in one managed comment, never in the issue b
 - `create_issue` creates an issue in `repo` as the role's identity, with a `title` and a `body`. The body ends with the role's footer and marker. The repository must be one that a board serves, and a repository on no board is refused before anything is written. The issue type is set to `type` by name in any case, or to PBI by default. An unknown type is skipped, and so is the type on a user-owned repository. Then the issue is added to the board that serves its repository, with no Status, so it counts as the board's first state. The type and board outcomes are reported in `type` and `board`, and never fail the create. When GitHub answers the create with a server error, or cannot be reached, or names no issue, the call fails and says only that the issue may or may not exist. Look for it before you create it again.
 - `add_blocked_by` marks the issue `item` as blocked by the issues `blocked_by`, by number in the same repository, with GitHub's native issue dependencies. Numbers are de-duplicated, and existing blockers stay. Each number lands in `blocked_by_written`, `skipped_existing` when it already blocks the issue, or `failed`, with a reason: the issue itself, a number with no issue, or a failed write. `ok` is true when nothing failed. The call is refused, and nothing is written, when the blocked issue cannot be resolved, or when it has more blockers than one answer lists.
 - `close_as_duplicate` closes the issues `duplicates`, by number in the same repository, with the reason duplicate, linked to the canonical issue `item`. Each number lands in `closed_as_duplicate`, `skipped_existing` when it is already closed as a duplicate of this canonical, or `failed`, with a reason: the canonical itself, a number with no issue, or a failed close. `ok` is true when nothing failed. The call is refused, and nothing is closed, when the canonical cannot be resolved.
+
+### Next items
+
+`next_items` picks the next issues a role should work, from its lane across the loaded boards, or the boards of one `owner`. Set `limit` from 1 to 25, 1 by default.
+
+1. The candidates are the issues in the role's lane. Pull requests are never picked. An item with a fresh claim is set aside before its live read, unless `include_claimed` is true. A claim older than `staleAfterMinutes` counts as unclaimed, because `claim_item` takes it over. A claim whose time cannot be read, or is in the future, is fresh. Only the oldest 100 candidates go on.
+2. Each candidate is read live, at most ten at a time: its board `Priority` number field as a whole number, its first 50 blockers, and its first 20 linked pull requests that close it.
+3. An item is left out when its read fails or its blockers are not all known, and `enrichment_errors` names it. It is also left out when it has an open blocker, or an open linked pull request that is not the role's own. A linked pull request with missing data counts as not the role's own, and so do more linked pull requests than one answer lists.
+4. A pull request is the role's own when its head branch starts with `<role>/`, or when one of its first 100 commit messages has a whole line `<Role>-Branch: #<issue>`, with the role name in any case, or `chore: start work on #<issue>`. Its author never counts, because agents open pull requests with a person's credentials.
+5. Each state ranks by its distance from the end of the role's lane on the item's own board. The lane's states are taken in that board's `statuses` order, so the furthest state the role works ranks first on every board, and work already started resumes before new work. States at the same distance on different boards tie, even when one board's lane is shorter. Then the highest priority comes first, with no priority last. Then the oldest comes first. The candidates at one distance are read before those at the next, and the reads stop once `limit` items are found.
+
+Each item carries its `priority`, `blocked_by`, `has_open_blockers` and `claim`: `null`, or its `by`, `at` and whether it is `stale`.
 
 ## Identity rules
 

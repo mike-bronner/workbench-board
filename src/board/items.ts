@@ -90,7 +90,8 @@ const contentFields = `
 	assignees(first: 20) { nodes { login } }
 `;
 
-const listQuery = `query BoardItems($owner: String!, $number: Int!, $after: String) {
+const itemsQuery = (operation: string, variables: string, fields: string) =>
+	`query ${operation}($owner: String!, $number: Int!, $after: String${variables}) {
 	repositoryOwner(login: $owner) {
 		... on ProjectV2Owner {
 			projectV2(number: $number) {
@@ -100,7 +101,7 @@ const listQuery = `query BoardItems($owner: String!, $number: Int!, $after: Stri
 						id
 						status: fieldValueByName(name: "Status") {
 							... on ProjectV2ItemFieldSingleSelectValue { name }
-						}
+						}${fields}
 						content {
 							__typename
 							... on Issue { ${contentFields} }
@@ -112,6 +113,20 @@ const listQuery = `query BoardItems($owner: String!, $number: Int!, $after: Stri
 		}
 	}
 }`;
+
+const listQuery = itemsQuery("BoardItems", "", "");
+
+const laneQuery = itemsQuery(
+	"LaneItems",
+	", $by: String!, $at: String!",
+	`
+						claimedBy: fieldValueByName(name: $by) {
+							... on ProjectV2ItemFieldTextValue { text }
+						}
+						claimedAt: fieldValueByName(name: $at) {
+							... on ProjectV2ItemFieldTextValue { text }
+						}`,
+);
 
 const fieldName = "field { ... on ProjectV2FieldCommon { name } }";
 
@@ -157,13 +172,15 @@ const catalogQuery = `query FieldCatalog($project: ID!) {
 	}
 }`;
 
+export const blockedByFields = `blockedBy(first: 50) {
+				totalCount
+				nodes { number title url state repository { nameWithOwner } }
+			}`;
+
 const blockersQuery = `query Blockers($id: ID!) {
 	node(id: $id) {
 		... on Issue {
-			blockedBy(first: 50) {
-				totalCount
-				nodes { number title url state repository { nameWithOwner } }
-			}
+			${blockedByFields}
 		}
 	}
 }`;
@@ -189,6 +206,19 @@ const content = z.object({
 	assignees: z.object({ nodes: z.array(z.object({ login: z.string() })) }),
 });
 
+const claimValue = z
+	.object({ text: z.string().nullable().optional() })
+	.nullable()
+	.optional();
+
+const listNode = z.object({
+	id: z.string(),
+	status: z.object({ name: z.string().optional() }).nullable(),
+	claimedBy: claimValue,
+	claimedAt: claimValue,
+	content: z.object({ __typename: z.string() }).loose().nullable(),
+});
+
 const listPage = z.object({
 	repositoryOwner: z
 		.object({
@@ -199,16 +229,7 @@ const listPage = z.object({
 							hasNextPage: z.boolean(),
 							endCursor: z.string().nullable(),
 						}),
-						nodes: z.array(
-							z.object({
-								id: z.string(),
-								status: z.object({ name: z.string().optional() }).nullable(),
-								content: z
-									.object({ __typename: z.string() })
-									.loose()
-									.nullable(),
-							}),
-						),
+						nodes: z.array(listNode),
 					}),
 				})
 				.nullable()
@@ -311,23 +332,21 @@ const catalogAnswer = z.object({
 		.nullable(),
 });
 
+export const blockedByConnection = z.object({
+	totalCount: z.int(),
+	nodes: z.array(
+		z.object({
+			number: z.int().positive(),
+			title: z.string(),
+			url: z.string(),
+			state: z.string(),
+			repository: z.object({ nameWithOwner: z.string() }),
+		}),
+	),
+});
+
 const blockersAnswer = z.object({
-	node: z
-		.object({
-			blockedBy: z.object({
-				totalCount: z.int(),
-				nodes: z.array(
-					z.object({
-						number: z.int().positive(),
-						title: z.string(),
-						url: z.string(),
-						state: z.string(),
-						repository: z.object({ nameWithOwner: z.string() }),
-					}),
-				),
-			}),
-		})
-		.nullable(),
+	node: z.object({ blockedBy: blockedByConnection }).nullable(),
 });
 
 export function parsed<T>(
@@ -417,11 +436,19 @@ function fieldValues(
 	});
 }
 
-export async function listBoardItems(
+export interface LaneItem {
+	item: BoardItem;
+	claimedBy: string | null;
+	claimedAt: string | null;
+}
+
+async function readBoardItems(
 	github: GitHubApi,
 	board: Board,
-): Promise<BoardItem[]> {
-	const items: BoardItem[] = [];
+	query: string,
+	variables: Record<string, unknown>,
+): Promise<{ item: BoardItem; node: z.output<typeof listNode> }[]> {
+	const items: { item: BoardItem; node: z.output<typeof listNode> }[] = [];
 	const cursors = new Set<string>();
 	let after: string | null = null;
 	do {
@@ -432,10 +459,11 @@ export async function listBoardItems(
 		}
 		const page: z.output<typeof listPage> = parsed(
 			listPage,
-			await github.graphql(listQuery, {
+			await github.graphql(query, {
 				owner: board.owner,
 				number: board.number,
 				after,
+				...variables,
 			}),
 			"board items",
 		);
@@ -450,7 +478,10 @@ export async function listBoardItems(
 			if (kind !== "Issue" && kind !== "PullRequest") continue;
 			const entry = parsed(content, node.content, "board item");
 			if (!servesRepo(board, entry.repository.nameWithOwner)) continue;
-			items.push(boardItem(board, node.id, node.status?.name ?? null, entry));
+			items.push({
+				item: boardItem(board, node.id, node.status?.name ?? null, entry),
+				node,
+			});
 		}
 		const { hasNextPage, endCursor } = project.items.pageInfo;
 		if (hasNextPage && endCursor === null) {
@@ -465,6 +496,46 @@ export async function listBoardItems(
 		if (after !== null) cursors.add(after);
 	} while (after !== null);
 	return items;
+}
+
+export async function listBoardItems(
+	github: GitHubApi,
+	board: Board,
+): Promise<BoardItem[]> {
+	return (await readBoardItems(github, board, listQuery, {})).map(
+		({ item }) => item,
+	);
+}
+
+function claimText(
+	value: z.output<typeof claimValue>,
+	field: string,
+	board: Board,
+): string | null {
+	if (value === null || value === undefined) return null;
+	if (value.text === undefined) {
+		throw new BoardError(
+			`the claim field "${field}" on ${boardLabel(board)} is not a text field`,
+		);
+	}
+	return value.text === null || value.text === "" ? null : value.text;
+}
+
+export async function listLaneItems(
+	github: GitHubApi,
+	board: Board,
+): Promise<LaneItem[]> {
+	const { byField, atField } = board.settings.claims;
+	return (
+		await readBoardItems(github, board, laneQuery, {
+			by: byField,
+			at: atField,
+		})
+	).map(({ item, node }) => ({
+		item,
+		claimedBy: claimText(node.claimedBy, byField, board),
+		claimedAt: claimText(node.claimedAt, atField, board),
+	}));
 }
 
 export async function resolveItem(
@@ -566,14 +637,20 @@ export async function blockersOf(
 	if (node === null) {
 		throw new GitHubError("GitHub's blockers answer names no issue");
 	}
-	const blocked_by = node.blockedBy.nodes.map((blocker) => ({
+	return blockersFrom(node.blockedBy);
+}
+
+export function blockersFrom(
+	connection: z.output<typeof blockedByConnection>,
+): Blockers {
+	const blocked_by = connection.nodes.map((blocker) => ({
 		item: itemKey(blocker.repository.nameWithOwner, blocker.number),
 		title: blocker.title,
 		url: blocker.url,
 		state: blocker.state,
 	}));
 	const open = blocked_by.some((blocker) => blocker.state === "OPEN");
-	const complete = node.blockedBy.totalCount <= blocked_by.length;
+	const complete = connection.totalCount <= blocked_by.length;
 	return {
 		blocked_by,
 		has_open_blockers: open ? true : complete ? false : null,

@@ -5249,3 +5249,653 @@ describe("priorityBucket", () => {
 		expect(priorityBucket(options("P0", "P1"), 8)).toBeUndefined();
 	});
 });
+
+describe("next_items", () => {
+	const minutesAgo = (minutes: number) =>
+		new Date(Date.now() - minutes * 60_000).toISOString();
+
+	interface LaneEntry {
+		id: string;
+		status: string | null;
+		content: unknown;
+		by?: string | null;
+		at?: string | null;
+		claimValue?: unknown;
+	}
+
+	function lanePage(entries: LaneEntry[], next: string | null = null): Reply {
+		return {
+			status: 200,
+			body: {
+				data: {
+					repositoryOwner: {
+						projectV2: {
+							items: {
+								pageInfo: { hasNextPage: next !== null, endCursor: next },
+								nodes: entries.map((entry) => ({
+									id: entry.id,
+									status: entry.status === null ? null : { name: entry.status },
+									claimedBy:
+										entry.claimValue ??
+										(entry.by === undefined || entry.by === null
+											? null
+											: { text: entry.by }),
+									claimedAt:
+										entry.at === undefined || entry.at === null
+											? null
+											: { text: entry.at },
+									content: entry.content,
+								})),
+							},
+						},
+					},
+				},
+			},
+		};
+	}
+
+	const open = (number: number) => ({
+		number,
+		title: `Blocker ${number}`,
+		url: `https://github.com/acme/api/issues/${number}`,
+		state: "OPEN",
+		repository: { nameWithOwner: "acme/api" },
+	});
+	const closed = (number: number) => ({ ...open(number), state: "CLOSED" });
+
+	function pull(
+		options: {
+			state?: string;
+			branch?: string | null;
+			messages?: string[];
+			author?: string;
+		} = {},
+	) {
+		return {
+			state: options.state ?? "OPEN",
+			headRefName: options.branch === undefined ? "feature/x" : options.branch,
+			author: { login: options.author ?? "jdoe" },
+			commits: {
+				nodes: (options.messages ?? ["fix: things"]).map((message) => ({
+					commit: { message },
+				})),
+			},
+		};
+	}
+
+	function enrichment(
+		options: {
+			priority?: unknown;
+			blockers?: unknown[];
+			blockerTotal?: number;
+			pulls?: unknown[];
+			pullTotal?: number;
+		} = {},
+	): Reply {
+		const blockers = options.blockers ?? [];
+		const pulls = options.pulls ?? [];
+		return {
+			status: 200,
+			body: {
+				data: {
+					node: {
+						priority: "priority" in options ? options.priority : { number: 5 },
+						content: {
+							blockedBy: {
+								totalCount: options.blockerTotal ?? blockers.length,
+								nodes: blockers,
+							},
+							closedByPullRequestsReferences: {
+								totalCount: options.pullTotal ?? pulls.length,
+								nodes: pulls,
+							},
+						},
+					},
+				},
+			},
+		};
+	}
+
+	function acme(
+		entries: LaneEntry[],
+		enrichments: Record<string, Reply> = {},
+		env: Record<string, string> = { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+	) {
+		return fake({
+			env,
+			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
+			graphql: {
+				LaneItems: lanePage(entries),
+				PickEnrichment: (entry) =>
+					enrichments[String(entry.variables?.item)] ?? enrichment(),
+			},
+		});
+	}
+
+	const enriched = (calls: Call[]) =>
+		calls
+			.filter((entry) => entry.operation === "PickEnrichment")
+			.map((entry) => entry.variables?.item);
+
+	async function pick(args: Record<string, unknown> = {}) {
+		const result = await call("next_items", { role: "watson", ...args });
+		expect(result.isError, result.text).toBe(false);
+		expectNoSecret(result.text);
+		return result.json() as {
+			items: {
+				key: string;
+				priority: number | null;
+				blocked_by: unknown[];
+				has_open_blockers: boolean;
+				claim: unknown;
+			}[];
+			enrichment_errors?: { item: string; error: string }[];
+		};
+	}
+
+	const keys = (picked: { items: { key: string }[] }) =>
+		picked.items.map((item) => item.key);
+
+	const backlog = (
+		id: string,
+		number: number,
+		extra: Partial<LaneEntry> = {},
+	) => ({
+		id,
+		status: "Backlog",
+		content: issue("acme/api", number, {
+			created: `2026-11-${String(number).padStart(2, "0")}T00:00:00Z`,
+		}),
+		...extra,
+	});
+
+	it("reads the lane with the claim field names as variables and enriches each candidate as the role", async () => {
+		const { calls } = acme([backlog("n1", 1)]);
+
+		const picked = await pick();
+
+		expect(keys(picked)).toEqual(["acme/api#1"]);
+		expect(picked.items[0]).toMatchObject({
+			key: "acme/api#1",
+			logical_state: "backlog",
+			priority: 5,
+			blocked_by: [],
+			has_open_blockers: false,
+			claim: null,
+		});
+		const graphql = calls.filter((entry) => entry.operation !== undefined);
+		expect(
+			graphql.map((entry) => [entry.operation, entry.auth, entry.variables]),
+		).toEqual([
+			[
+				"LaneItems",
+				buildToken,
+				{
+					owner: "acme",
+					number: 4,
+					after: null,
+					by: "Claimed by",
+					at: "Claimed at",
+				},
+			],
+			["PickEnrichment", buildToken, { item: "n1", priority: "Priority" }],
+		]);
+	});
+
+	it("returns one item by default, up to the limit, and refuses a limit outside 1 to 25", async () => {
+		acme([1, 2, 3].map((number) => backlog(`n${number}`, number)));
+
+		expect(keys(await pick())).toEqual(["acme/api#1"]);
+		expect(keys(await pick({ limit: 2 }))).toEqual([
+			"acme/api#1",
+			"acme/api#2",
+		]);
+		expect(keys(await pick({ limit: 25 }))).toHaveLength(3);
+		for (const limit of [0, 26]) {
+			const result = await call("next_items", { role: "watson", limit });
+			expect(result.isError).toBe(true);
+		}
+	});
+
+	it("keeps only issues in the role's lane", async () => {
+		const { calls } = acme([
+			{ id: "t", status: "Inbox", content: issue("acme/api", 1) },
+			{ id: "none", status: null, content: issue("acme/api", 2) },
+			{ id: "b", status: "Backlog", content: issue("acme/api", 3) },
+			{ id: "d", status: "In progress", content: issue("acme/api", 4) },
+			{ id: "r", status: "In review", content: issue("acme/api", 5) },
+			{
+				id: "pr",
+				status: "In progress",
+				content: issue("acme/api", 6, { kind: "PullRequest" }),
+			},
+			{ id: "x", status: "Elsewhere", content: issue("acme/api", 7) },
+		]);
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["acme/api#4", "acme/api#3"]);
+		expect(enriched(calls).sort()).toEqual(["b", "d"]);
+	});
+
+	it("counts an item with no Status as the first state, in a lane that starts there", async () => {
+		acme([{ id: "none", status: null, content: issue("acme/api", 2) }]);
+
+		const result = await call("next_items", { role: "lestrade" });
+
+		expect(
+			result.json().items.map((item: { key: string }) => item.key),
+		).toEqual(["acme/api#2"]);
+	});
+
+	it("sets aside a freshly claimed item before any enrichment read", async () => {
+		const { calls } = acme([
+			backlog("n1", 1, { by: "holmes:abc", at: minutesAgo(5) }),
+			backlog("n2", 2),
+		]);
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["acme/api#2"]);
+		expect(enriched(calls)).toEqual(["n2"]);
+	});
+
+	it("sets aside a claim whose time cannot be read, or is in the future", async () => {
+		const { calls } = acme([
+			backlog("n1", 1, { by: "holmes:abc", at: null }),
+			backlog("n2", 2, { by: "holmes:abc", at: "soon" }),
+			backlog("n3", 3, { by: "holmes:abc", at: minutesAgo(-60) }),
+		]);
+
+		expect(keys(await pick({ limit: 25 }))).toEqual([]);
+		expect(enriched(calls)).toEqual([]);
+	});
+
+	it("counts a stale claim as unclaimed and says it is stale", async () => {
+		const at = minutesAgo(241);
+		acme([backlog("n1", 1, { by: "holmes:abc", at })]);
+
+		const picked = await pick();
+
+		expect(keys(picked)).toEqual(["acme/api#1"]);
+		expect(picked.items[0]?.claim).toEqual({
+			by: "holmes:abc",
+			at,
+			stale: true,
+		});
+	});
+
+	it("keeps a freshly claimed item when claimed items are requested", async () => {
+		const at = minutesAgo(5);
+		const { calls } = acme([backlog("n1", 1, { by: "watson:abc", at })]);
+
+		const picked = await pick({ include_claimed: true });
+
+		expect(keys(picked)).toEqual(["acme/api#1"]);
+		expect(picked.items[0]?.claim).toEqual({
+			by: "watson:abc",
+			at,
+			stale: false,
+		});
+		expect(enriched(calls)).toEqual(["n1"]);
+	});
+
+	it("refuses a claim field that is not a text field", async () => {
+		acme([backlog("n1", 1, { claimValue: {} })]);
+
+		const result = await call("next_items", { role: "watson" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			'the claim field "Claimed by" on acme#4 is not a text field',
+		);
+	});
+
+	it("leaves out an item whose enrichment is unknown and names it", async () => {
+		acme(
+			[1, 2, 3, 4, 5].map((number) => backlog(`n${number}`, number)),
+			{
+				n1: { status: 502, body: { message: "Bad gateway" } },
+				n2: { status: 200, body: { data: { node: null } } },
+				n3: {
+					status: 200,
+					body: { data: { node: { priority: null, content: {} } } },
+				},
+				n4: enrichment({
+					blockers: Array.from({ length: 50 }, (_, index) =>
+						closed(index + 100),
+					),
+					blockerTotal: 51,
+				}),
+			},
+		);
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["acme/api#5"]);
+		expect(picked.enrichment_errors?.map((entry) => entry.item)).toEqual([
+			"acme/api#1",
+			"acme/api#2",
+			"acme/api#3",
+			"acme/api#4",
+		]);
+		expect(picked.enrichment_errors?.[1]?.error).toBe(
+			"GitHub's next-item answer names no issue",
+		);
+		expect(picked.enrichment_errors?.[3]?.error).toBe(
+			"it has more blockers than one answer lists",
+		);
+	});
+
+	it("leaves out an item with an open blocker and keeps one whose blockers are closed", async () => {
+		acme([backlog("n1", 1), backlog("n2", 2)], {
+			n1: enrichment({ blockers: [closed(20), open(21)] }),
+			n2: enrichment({ blockers: [closed(22)] }),
+		});
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["acme/api#2"]);
+		expect(picked.items[0]?.blocked_by).toEqual([
+			{
+				item: "acme/api#22",
+				title: "Blocker 22",
+				url: "https://github.com/acme/api/issues/22",
+				state: "CLOSED",
+			},
+		]);
+		expect(picked.enrichment_errors).toBeUndefined();
+	});
+
+	it.each([
+		["a branch under the role's prefix", pull({ branch: "watson/7-fix" })],
+		[
+			"a whole-line branch marker",
+			pull({ messages: ["feat: x\n\nWatson-Branch: #7"] }),
+		],
+		[
+			"a branch marker with the role in any case",
+			pull({ messages: ["WATSON-Branch: #7\r\n"] }),
+		],
+		[
+			"a start-work commit",
+			pull({ messages: ["fix: a", "chore: start work on #7"] }),
+		],
+		["a closed pull request", pull({ state: "CLOSED" })],
+		["a merged pull request", pull({ state: "MERGED" })],
+	])("keeps an item whose linked pull request is %s", async (_, linked) => {
+		acme([backlog("n7", 7)], { n7: enrichment({ pulls: [linked] }) });
+
+		expect(keys(await pick())).toEqual(["acme/api#7"]);
+	});
+
+	it.each([
+		["on another branch", pull({ branch: "feature/7" })],
+		["on another role's prefix", pull({ branch: "holmes/7" })],
+		["on a prefix without the slash", pull({ branch: "watson-7" })],
+		["on the role's prefix in another case", pull({ branch: "Watson/7" })],
+		["authored by the role's login", pull({ author: "watson-bot[bot]" })],
+		["marked for another issue", pull({ messages: ["Watson-Branch: #70"] })],
+		["marked inside a line", pull({ messages: ["see Watson-Branch: #7"] })],
+		["marked by another role", pull({ messages: ["Holmes-Branch: #7"] })],
+		[
+			"with a start-work line for another issue",
+			pull({ messages: ["chore: start work on #8"] }),
+		],
+		[
+			"with no branch or commits",
+			{ state: "OPEN", headRefName: null, commits: null },
+		],
+		["missing entirely", null],
+	])(
+		"leaves out an item with an open linked pull request %s",
+		async (_, linked) => {
+			acme([backlog("n7", 7)], { n7: enrichment({ pulls: [linked] }) });
+
+			const picked = await pick();
+
+			expect(keys(picked)).toEqual([]);
+			expect(picked.enrichment_errors).toBeUndefined();
+		},
+	);
+
+	it("leaves out an item with more linked pull requests than one answer lists", async () => {
+		acme([backlog("n7", 7)], {
+			n7: enrichment({ pulls: [pull({ branch: "watson/7" })], pullTotal: 21 }),
+		});
+
+		expect(keys(await pick())).toEqual([]);
+	});
+
+	it("keeps an item when one linked pull request is the role's own and a foreign one is closed", async () => {
+		acme([backlog("n7", 7)], {
+			n7: enrichment({
+				pulls: [pull({ branch: "watson/7" }), pull({ state: "CLOSED" })],
+			}),
+		});
+
+		expect(keys(await pick())).toEqual(["acme/api#7"]);
+	});
+
+	it("orders states further along first, then priority highest first with none last, then oldest first", async () => {
+		const development = (id: string, number: number) => ({
+			...backlog(id, number),
+			status: "In progress",
+		});
+		acme(
+			[
+				backlog("b1", 1),
+				backlog("b2", 2),
+				backlog("b3", 3),
+				backlog("b4", 4),
+				development("d5", 5),
+				development("d6", 6),
+			],
+			{
+				b1: enrichment({ priority: null }),
+				b2: enrichment({ priority: { number: 3 } }),
+				b3: enrichment({ priority: { number: 8 } }),
+				b4: enrichment({ priority: { number: 8.9 } }),
+				d5: enrichment({ priority: null }),
+				d6: enrichment({ priority: { number: 1 } }),
+			},
+		);
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual([
+			"acme/api#6",
+			"acme/api#5",
+			"acme/api#3",
+			"acme/api#4",
+			"acme/api#2",
+			"acme/api#1",
+		]);
+		expect(picked.items.map((item) => item.priority)).toEqual([
+			1,
+			null,
+			8,
+			8,
+			3,
+			null,
+		]);
+	});
+
+	it("reads no priority from a Priority field that is not a number", async () => {
+		acme([backlog("n1", 1)], { n1: enrichment({ priority: {} }) });
+
+		expect((await pick()).items[0]?.priority).toBeNull();
+	});
+
+	it("enriches the states further along first and stops once the limit is met", async () => {
+		const { calls } = acme([
+			backlog("b1", 1),
+			{ ...backlog("d2", 2), status: "In progress" },
+			{ ...backlog("d3", 3), status: "In progress" },
+		]);
+
+		expect(keys(await pick())).toEqual(["acme/api#2"]);
+		expect(enriched(calls).sort()).toEqual(["d2", "d3"]);
+	});
+
+	it("enriches only the oldest 100 candidates", async () => {
+		const entries = Array.from({ length: 101 }, (_, index) => ({
+			id: `n${index}`,
+			status: "Backlog",
+			content: issue("acme/api", index + 1, {
+				created: new Date(
+					Date.UTC(2026, 0, 1) + (100 - index) * 60_000,
+				).toISOString(),
+			}),
+		}));
+		const { calls } = acme(entries);
+
+		const picked = await pick({ limit: 25 });
+
+		expect(enriched(calls)).toHaveLength(100);
+		expect(enriched(calls)).not.toContain("n0");
+		expect(keys(picked)[0]).toBe("acme/api#101");
+	});
+
+	it("enriches at most ten candidates at a time", async () => {
+		let active = 0;
+		let peak = 0;
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
+			graphql: {
+				LaneItems: lanePage(
+					Array.from({ length: 25 }, (_, index) =>
+						backlog(`n${index}`, index + 1),
+					),
+				),
+				PickEnrichment: async () => {
+					active += 1;
+					peak = Math.max(peak, active);
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					active -= 1;
+					return enrichment();
+				},
+			},
+		});
+
+		expect(keys(await pick({ limit: 25 }))).toHaveLength(25);
+		expect(peak).toBe(10);
+	});
+
+	it("ranks states by their distance from the end of the role's lane on each item's own board", async () => {
+		const settings = (
+			owner: string,
+			statuses: string,
+			transitions: string,
+		) => `boards:
+  - owner: ${owner}
+    ownerType: organization
+    project: 1
+    repos: [${owner}/app]
+    statuses:
+${statuses}
+identities:
+  build-token:
+    mode: token
+    env: BUILD_TOKEN
+roles:
+  watson:
+    kind: build
+    identity: build-token
+    transitions:
+${transitions}
+claims:
+  staleAfterMinutes: 240
+`;
+		const entry = (owner: string, number: number, status: string) => ({
+			id: `${owner}-${number}`,
+			status,
+			content: issue(`${owner}/app`, number, {
+				created: `2026-11-${String(number).padStart(2, "0")}T00:00:00Z`,
+			}),
+		});
+		const { calls } = fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme globex" },
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settings(
+						"acme",
+						"      ready: Ready\n      in-progress: Doing",
+						"      - from: in-progress\n        to: ready",
+					),
+				),
+				[settingsRoute("globex")]: contents(
+					settings(
+						"globex",
+						"      backlog: Backlog\n      triage: Inbox\n      ready: Ready\n      in-progress: Doing",
+						"      - from: ready\n        to: in-progress\n      - from: in-progress\n        to: ready",
+					),
+				),
+			},
+			graphql: {
+				LaneItems: (call) =>
+					call.variables?.owner === "acme"
+						? lanePage([entry("acme", 3, "Doing")])
+						: lanePage([
+								entry("globex", 1, "Ready"),
+								entry("globex", 2, "Doing"),
+							]),
+				PickEnrichment: (call) =>
+					enrichment({
+						priority: {
+							number: { "acme-3": 1, "globex-1": 9, "globex-2": 5 }[
+								String(call.variables?.item)
+							],
+						},
+					}),
+			},
+		});
+
+		expect(keys(await pick({ limit: 1 }))).toEqual(["globex/app#2"]);
+		expect(enriched(calls).sort()).toEqual(["acme-3", "globex-2"]);
+		expect(keys(await pick({ limit: 25 }))).toEqual([
+			"globex/app#2",
+			"acme/app#3",
+			"globex/app#1",
+		]);
+	});
+
+	it("picks across the loaded boards as each board's own role", async () => {
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme globex" },
+			rest: {
+				[settingsRoute("acme")]: contents(settingsFile(acmeBoard)),
+				[settingsRoute("globex")]: contents(settingsFile(globexBoard)),
+			},
+			graphql: {
+				LaneItems: (entry) =>
+					entry.variables?.owner === "acme"
+						? lanePage([backlog("a1", 1)])
+						: lanePage([
+								{
+									id: "g1",
+									status: "Doing",
+									content: issue("globex/portal", 9, {
+										created: "2026-11-20T00:00:00Z",
+									}),
+								},
+							]),
+				PickEnrichment: enrichment(),
+			},
+		});
+
+		const picked = await pick({ limit: 25 });
+
+		expect(keys(picked)).toEqual(["globex/portal#9", "acme/api#1"]);
+	});
+
+	it("refuses a role that no loaded board defines", async () => {
+		acme([backlog("n1", 1)]);
+
+		const result = await call("next_items", { role: "moriarty" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe("no configured board has a role named moriarty");
+	});
+});

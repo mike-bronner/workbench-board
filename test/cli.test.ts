@@ -22,6 +22,7 @@ const tools = [
 	"get_item",
 	"list_items",
 	"move_item",
+	"next_items",
 	"release_item",
 	"set_acceptance_criteria",
 	"submit_review",

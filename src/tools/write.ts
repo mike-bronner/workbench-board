@@ -22,6 +22,7 @@ import {
 	type Board,
 	BoardError,
 	boardLabel,
+	claimIsFresh,
 	itemKey,
 	movesFrom,
 	parseItemKey,
@@ -228,13 +229,10 @@ async function claimItem(
 	const resolved = await resolveOn(github, board, input.item);
 	const staleAfterMinutes = board.settings.claims.staleAfterMinutes;
 	const current = claimOn(board, resolved);
-	if (current !== null) {
-		const age = Date.now() - Date.parse(current.claimed_at ?? "");
-		if (!(age > staleAfterMinutes * 60_000)) {
-			throw new BoardError(
-				`${input.item} is already claimed by ${holderOf(current)}. Release it first if the run that claimed it is no longer alive. A claim goes stale after ${staleAfterMinutes} minutes.`,
-			);
-		}
+	if (current !== null && claimIsFresh(board, current.claimed_at)) {
+		throw new BoardError(
+			`${input.item} is already claimed by ${holderOf(current)}. Release it first if the run that claimed it is no longer alive. A claim goes stale after ${staleAfterMinutes} minutes.`,
+		);
 	}
 
 	const nonce = `${input.role}:${randomUUID()}`;

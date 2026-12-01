@@ -67,6 +67,11 @@ export function stateOf(board: Board, column: string | null): string | null {
 	return found?.[0] ?? null;
 }
 
+export function claimIsFresh(board: Board, claimedAt: string | null): boolean {
+	const age = Date.now() - Date.parse(claimedAt ?? "");
+	return !(age > board.settings.claims.staleAfterMinutes * 60_000);
+}
+
 export function statesOf(board: Board): string[] {
 	return Object.keys(board.config.statuses);
 }
