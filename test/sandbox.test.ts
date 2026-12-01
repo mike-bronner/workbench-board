@@ -37,6 +37,29 @@ describe("the test sandbox", () => {
 		);
 	});
 
+	it("feeds input to the command on standard input", async () => {
+		expect(
+			await run(
+				process.execPath,
+				["-e", "process.stdin.pipe(process.stdout)"],
+				"fed on standard input",
+			),
+		).toBe("fed on standard input");
+	});
+
+	it("fails a command that exits without reading all of its input", async () => {
+		await expect(
+			run(process.execPath, ["-e", ""], "x".repeat(8_000_000)),
+		).rejects.toMatchObject({ name: "CommandError", code: "input" });
+	});
+
+	it("fails a missing command given input without crashing", async () => {
+		await expect(run("security", ["-i"], "input")).rejects.toMatchObject({
+			name: "CommandError",
+			code: "ENOENT",
+		});
+	});
+
 	it("reports a failed command by its name and code only", async () => {
 		const error = await run(process.execPath, [
 			"-e",

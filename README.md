@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, and proposes a settings file for a new board and opens a pull request that adds it.
+This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, proposes a settings file for a new board and opens a pull request that adds it, and creates a team's build and review GitHub Apps.
 
 ## Run the server locally
 
@@ -185,7 +185,7 @@ It never renames, reorders, retypes or deletes an existing field, option or issu
 - `states` maps the logical states `triage`, `backlog`, `development`, `review` and `done` to the board's own Status columns, matched by common names in any case, such as Inbox, Ready, Todo, In progress, In review and Done. A state with no matching column gets a new column name, with `on_board: false`. `setup_board` adds that column after the settings are merged. `unmapped_columns` names each board column that no state maps to.
 - `repos_on_board` lists the owner's repositories whose issues or pull requests are on the board. `other_owner_repos` lists those of other owners, which a settings file cannot govern, so they are left out. Pass `repos` to add repositories, as on a new board with no items. A board with no repository of the owner, and none passed, is refused.
 - The roles are `lestrade` (triage, from triage to backlog), `watson` (build, from backlog to development and from development to review) and `holmes` (review, from review to done or back to development).
-- On an organization, the identities default to two Apps: `build-app` for lestrade and watson, and `review-app` for holmes, because GitHub refuses a review by the pull request's author. Pass `build_app_id` and `review_app_id`. An App id not given stays `null` and is listed in `inputs_needed`, and no file is offered until every one is filled. Pass `identities: tokens` for two token identities instead. A user-owned board always uses token identities, and asking for Apps there is refused.
+- On an organization, the identities default to two Apps: `build-app` for lestrade and watson, and `review-app` for holmes, because GitHub refuses a review by the pull request's author. Pass `build_app_id` and `review_app_id`, which `init` prints when it creates each App. An App id not given stays `null` and is listed in `inputs_needed`, and no file is offered until every one is filled. Pass `identities: tokens` for two token identities instead. A user-owned board always uses token identities, and asking for Apps there is refused.
 - The claim fields are `Claimed by` and `Claimed at`, stale after 240 minutes, and the Flare map is empty.
 - `notes` says in plain words what the person should know, and `file` holds the exact YAML once no input is needed.
 
@@ -198,6 +198,60 @@ Pass an edited proposal back in `proposal`, with `owner`, to check it without re
 - Opens a pull request into the default branch. Its body explains the file in plain words, says when it replaces an existing file, and holds no secret.
 
 It never writes the default branch, never merges, and never creates a repository. When `<owner>/.github` is missing, it says so and how to create it. A second run for the same proposal opens no second pull request: it returns the one that is open. When the default branch already holds the same file, it opens nothing. When GitHub refuses the pull request because a settings branch left from an earlier run is already part of the default branch, it names that branch to delete.
+
+## Create the Apps
+
+Each team creates its own two Apps on its organization. No App is public, and no two Apps share a key. Run `init` once for each App, on a Mac, as a person who can create Apps on the organization:
+
+```sh
+npx workbench-board init build --org acme --secret-org-repos api,web
+npx workbench-board init review --org acme --secret-repos api
+```
+
+- `build` creates the App that lestrade and watson act as. `review` creates the App that holmes acts as.
+- `--name` sets the App's name. It is `<org> workbench <build|review>` by default.
+- `--secret-org-repos` sets the private key as an organization Actions secret, visible to the named repositories only. `--secret-repos` sets it as a secret on each named repository of the organization. Both take names separated by commas.
+
+The person clicks only two buttons:
+
+1. `init` starts a one-time listener on `127.0.0.1`, on a free port, and opens its page in the browser. The page posts the App's manifest to GitHub's new-App page for the organization. A random state value is on the form's action address, because GitHub refuses a redirect address with a query. The manifest has no webhook, because GitHub refuses a loopback webhook address.
+2. The person clicks **Create GitHub App**. GitHub sends the browser back to the listener with a code and the state. The listener refuses a request with a missing or wrong state, a request on another host name, and any method but GET. It accepts one matching request, and exchanges its code for the App's id, slug and private key right away.
+3. `init` prints the App id and slug, which are not secret. Pass the id to `propose_settings`.
+4. It stores the private key in the Keychain, with the service `workbench-board` and the account `build-app` or `review-app`, as the proposed settings name it. The key goes to `security -i` on standard input, never as an argument. `init` reads the entry back to confirm it.
+5. When Actions targets are named, it pipes the key into `gh secret set` on standard input, as `BUILD_APP_KEY` or `REVIEW_APP_KEY`. Otherwise it says that no Actions secret was set, and prints a command that sets one later from the Keychain without printing the key:
+
+   ```sh
+   security find-generic-password -s workbench-board -a build-app -w | gh secret set BUILD_APP_KEY --repo acme/api
+   ```
+
+   A secret set with this command holds the key hex-encoded, as the Keychain stores it. A secret set through named targets holds the PEM text. workbench-board reads both forms.
+
+6. It opens the App's install page. The person clicks **Install**: no GitHub API installs an App. GitHub sends the browser back to the listener with the installation id. `init` accepts it only when GitHub confirms, for the App's own token, that the installation is of this App on the organization. Then the listener shuts down.
+
+The private key never appears in the output, an error, a log, a file or a command line. `init` refuses in CI, refuses when the Keychain already holds the App's entry, and refuses Actions targets when gh is not installed, all before it creates anything. Each step waits 15 minutes for the browser. An App created on the GitHub page after the first wait has ended has no stored key: delete it in the organization's App settings before you run `init` again. When the Keychain store fails, the App exists without a usable key: delete it in the organization's App settings and run `init` again.
+
+### Permissions
+
+Each App asks for the least that its roles' tools need. Both Apps get Metadata read, which GitHub gives every App.
+
+| Permission            | Build App | Review App |
+| --------------------- | --------- | ---------- |
+| Organization projects | write     | write      |
+| Issues                | write     | write      |
+| Pull requests         | read      | write      |
+| Contents              | read      | read       |
+
+The tools need them as follows:
+
+- **Organization projects read:** `get_item`, `list_items`, `describe_board` and `next_items` read the board.
+- **Organization projects write:** `claim_item`, `release_item`, `move_item` and `update_fields` write board fields. `create_issue` adds the new issue to the board.
+- **Issues read:** `get_item` and `next_items` read issues and their blockers.
+- **Issues write:** `add_comment`, `set_acceptance_criteria`, `tick_acceptance_criteria`, `create_issue`, `add_blocked_by` and `close_as_duplicate`. `update_fields` sets an issue's type and Priority field with it. A comment on a pull request's conversation goes through the issue comments API, so it needs issues write too.
+- **Pull requests read:** `get_item` reads a pull request item, and `next_items` reads each item's linked pull requests and their commits.
+- **Pull requests write:** `submit_review`, on the review App only. The build roles never review, and their pull requests are opened with a person's credentials.
+- **Contents read:** no tool reads repository contents as an App today. `next_items` reads the commit messages of linked pull requests, and GitHub may require Contents read for an App to read them. Confirm this on the first live run.
+
+`check_setup`, `setup_board`, `propose_settings` and `open_settings_pr` act as the person's gh login, so they need no App permission.
 
 ## Identity rules
 

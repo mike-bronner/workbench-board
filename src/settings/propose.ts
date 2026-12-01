@@ -74,7 +74,7 @@ export function mapColumns(columns: string[]) {
 	};
 }
 
-const appIdentity = (name: string, appId: number | undefined) => ({
+export const appIdentity = (name: string, appId?: number) => ({
 	mode: "app",
 	appId: appId ?? null,
 	privateKey: {

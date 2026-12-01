@@ -10,17 +10,37 @@ export class CommandError extends Error {
 	}
 }
 
-export function run(command: string, args: string[]): Promise<string> {
+export function run(
+	command: string,
+	args: string[],
+	input?: string,
+): Promise<string> {
 	return new Promise((resolve, reject) => {
-		execFile(
+		let inputFailed = false;
+		const child = execFile(
 			command,
 			args,
 			{ encoding: "utf8", timeout: 30_000, windowsHide: true },
 			(error, stdout) => {
-				if (error === null) resolve(stdout);
-				else reject(new CommandError(command, String(error.code ?? "error")));
+				if (error !== null) {
+					reject(new CommandError(command, String(error.code ?? "error")));
+				} else if (inputFailed) {
+					reject(new CommandError(command, "input"));
+				} else {
+					resolve(stdout);
+				}
 			},
 		);
+		if (input === undefined) return;
+		const stdin = child.stdin;
+		if (stdin === null) {
+			inputFailed = true;
+			return;
+		}
+		stdin.on("error", () => {
+			inputFailed = true;
+		});
+		stdin.end(input);
 	});
 }
 

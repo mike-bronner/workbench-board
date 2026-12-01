@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
@@ -74,5 +75,30 @@ describe("workbench-board CLI over stdio", () => {
 			version: pkg.version,
 		});
 		expect(toolNames(await connected.listTools())).toEqual(tools);
+	});
+});
+
+describe("workbench-board init", () => {
+	it("refuses in CI before it creates anything", async () => {
+		const result = await new Promise<{ code: number | null; stderr: string }>(
+			(resolve) => {
+				execFile(
+					process.execPath,
+					[cli, "init", "build", "--org", "acme"],
+					{ env: { PATH: process.env.PATH, CI: "true" } },
+					(error, _stdout, stderr) =>
+						resolve({
+							code: error === null ? 0 : (error.code as number),
+							stderr,
+						}),
+				);
+			},
+		);
+
+		expect(result).toEqual({
+			code: 1,
+			stderr:
+				"workbench-board init: init creates a GitHub App in your browser, so it does not run in CI.\n",
+		});
 	});
 });
