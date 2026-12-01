@@ -266,13 +266,13 @@ async function describeRoles(client: GitHubClient, board: Board) {
 					mode: identity?.mode ?? null,
 					login: await github.login(),
 				};
-			} catch (error) {
+			} catch {
 				return {
 					...described,
 					identity: null,
 					mode: null,
 					login: null,
-					error: safeMessage(error),
+					error: `the identity of ${roleName} is not available`,
 				};
 			}
 		}),

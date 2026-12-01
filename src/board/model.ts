@@ -60,7 +60,7 @@ export function isBoard(board: Board, owner: string, number: number): boolean {
 }
 
 export function stateOf(board: Board, column: string | null): string | null {
-	if (column === null) return null;
+	if (column === null) return statesOf(board)[0] ?? null;
 	const found = Object.entries(board.config.statuses).find(([, name]) =>
 		same(name, column),
 	);
@@ -71,10 +71,30 @@ export function statesOf(board: Board): string[] {
 	return Object.keys(board.config.statuses);
 }
 
+export function stateNamed(board: Board, name: string): string | null {
+	return (
+		statesOf(board).find((state) => same(state, name)) ?? stateOf(board, name)
+	);
+}
+
+const transitionsOf = (settings: Settings, role: string) =>
+	(Object.hasOwn(settings.roles, role) ? settings.roles[role] : undefined)
+		?.transitions ?? [];
+
 export function laneOf(settings: Settings, role: string): string[] {
-	const entry = Object.hasOwn(settings.roles, role)
-		? settings.roles[role]
-		: undefined;
-	if (entry === undefined) return [];
-	return [...new Set(entry.transitions.map((transition) => transition.from))];
+	return [
+		...new Set(
+			transitionsOf(settings, role).map((transition) => transition.from),
+		),
+	];
+}
+
+export function movesFrom(
+	settings: Settings,
+	role: string,
+	from: string,
+): string[] {
+	return transitionsOf(settings, role)
+		.filter((transition) => transition.from === from)
+		.map((transition) => transition.to);
 }

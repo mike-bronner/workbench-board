@@ -12,7 +12,14 @@ const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as {
 };
 const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 
-const readTools = ["describe_board", "get_item", "list_items"];
+const tools = [
+	"claim_item",
+	"describe_board",
+	"get_item",
+	"list_items",
+	"move_item",
+	"release_item",
+];
 const toolNames = (listed: { tools: { name: string }[] }) =>
 	listed.tools.map((tool) => tool.name).sort();
 
@@ -40,7 +47,7 @@ describe("workbench-board CLI over stdio", () => {
 			version: pkg.version,
 		});
 		expect(connected.getServerCapabilities()?.tools).toBeDefined();
-		expect(toolNames(await connected.listTools())).toEqual(readTools);
+		expect(toolNames(await connected.listTools())).toEqual(tools);
 	});
 
 	it("completes the 2026-07-28 handshake and lists tools", async () => {
@@ -53,6 +60,6 @@ describe("workbench-board CLI over stdio", () => {
 			name: pkg.name,
 			version: pkg.version,
 		});
-		expect(toolNames(await connected.listTools())).toEqual(readTools);
+		expect(toolNames(await connected.listTools())).toEqual(tools);
 	});
 });

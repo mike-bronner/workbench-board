@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy.
 
-This release reads boards. It has no tools that write yet.
+This release reads boards, claims and releases items, and moves items between states. It has no comment, review or field tools yet.
 
 ## Run the server locally
 
@@ -36,7 +36,7 @@ A settings file governs only its own owner. Every board it defines must belong t
 
 The server loads an owner's settings the first time a tool touches one of the owner's repositories or boards, and keeps them only when they load cleanly. To load some owners at start, so that a list or a description covers them before any of their items is touched, name them in `WORKBENCH_BOARD_OWNERS`, separated by commas or spaces. An owner named there must have a settings file.
 
-A settings file names identities on your own machine, such as your gh login. So an agent steered to another owner's repository can act there as your account, if that owner's file names your identities. It can do only what that account may already do there, such as comment on public issues.
+A settings file names identities on the machine that runs the server: a gh login on your own machine, and any environment variable in CI. So an agent steered to another owner's repository can act there as your account, or as the token in any environment variable of a CI run, if that owner's file names it. It can do only what that account or token may already do there, such as comment on public issues.
 
 The server reads settings files as gh's active login on your own machine, and with the token in `GITHUB_TOKEN` in CI. The GitHub Actions `GITHUB_TOKEN` is enough when it can read the owner's `.github` repository, such as a public one.
 
@@ -46,7 +46,7 @@ boards:
     ownerType: organization # or user
     project: 4
     repos: [acme/api, acme/web]
-    statuses: # logical state: this board's Status column
+    statuses: # logical state: this board's Status column. The first state also holds items with no Status.
       triage: Inbox
       backlog: Backlog
       development: In progress
@@ -104,11 +104,16 @@ A run is a CI run when `GITHUB_ACTIONS` is `true`, or when `CI` is set to anythi
 
 ## Tools
 
-Every tool that reads a board takes a `role`, and reads as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
+**An item with no Status is in the first state.** An item whose Status is empty counts as the first logical state in its board's `statuses` map, in the order the settings file lists them. In the settings example above, that is `triage`. This holds for `get_item`, for `list_items` by state or lane, and for `move_item`. An item whose Status is set but maps to no logical state has no logical state.
+
+Every tool takes a `role`, and acts as that role's identity. An item is named `owner/repo#number`, for an issue or a pull request.
 
 - `get_item` returns the item, its board field values and the board's field catalog. A repository on no configured board, or an item that is not on its board, is a normal answer with `found: false` and a `reason`. With `blockers: true` it adds the issues that block the item. `has_open_blockers` is `null` when it is not known, and `null` means do not proceed.
 - `list_items` lists items across every loaded board. Select them by logical `states`, or by a role's `lane`: the states its transitions start from. Each board's own Status columns are used. Filter by `status` columns (`null` for no status) and by `labels` (any of them), and set `limit` (1 to 100, 25 by default), `order` (`newest` or `oldest`) and `owner`. When no board is loaded yet, it says so and asks for an `owner` or `WORKBENCH_BOARD_OWNERS`, and it names any owner whose settings did not load.
-- `describe_board` describes the loaded boards, or the boards of one `owner`: owner and number, repositories, the logical-state-to-column map, the claim field names, and each role's kind, lane, identity, identity mode and acting login. With `repo`, it tells whether a board serves that repository.
+- `describe_board` describes the loaded boards, or the boards of one `owner`: owner and number, repositories, the logical-state-to-column map, the claim field names, and each role's kind, lane, identity, identity mode and acting login. A role whose identity cannot act is described only as not available, so the answer never says which environment variables are set. With `repo`, it tells whether a board serves that repository.
+- `claim_item` claims an item for a role, so that one run works it. GitHub has no conditional write for a field, and the last write wins. So the server first writes the time to the claim-at field, then a unique claim value, `<role>:<uuid>`, to the claim-by field. It waits 3 seconds for the writes to settle and reads both fields back. A run succeeds only when both fields still hold its own value and time. Any other run is told it lost and who holds the claim. A run that takes longer than 3 seconds from its first read to the answer of its claim write is told it lost, because another run may have read back its own claim in that time. Its value may then stay on the item, and it goes stale after `staleAfterMinutes`. The answer returns the run's `claim` value, to pass back to `release_item`. A fresh claim is refused, naming its holder. A claim whose time cannot be read, or whose time is in the future, is refused the same way. A claim older than `staleAfterMinutes` is taken over, and the answer says so in `took_over`. Both claim fields must be text fields.
+- `release_item` clears the claim fields. Pass the `claim` that `claim_item` returned. When the item no longer holds that claim, for example because another run took it over, the claim is left in place and the answer has `released: false` and names the current holder. When the item still holds that claim but it is stale, or within one minute of `staleAfterMinutes`, it is also left in place with `released: false`. `claim_item` takes over a stale claim, and a release could otherwise clear the claim of the run that just took it over. Without a `claim`, any claim is cleared, as the dispatch sweep needs. Releasing an unclaimed item without a `claim` succeeds too, so cleanup never fails. `was_claimed` and `held_by` tell whether and by whom the item was claimed.
+- `move_item` moves an item to a logical state, or to a Status column by its board name in any case, and sets the board's own Status column. It makes only the moves that the role's `transitions` allow from the item's current state. A refusal names the role, the from-state, the to-state and the moves the role may make from there. An item with a Status that maps to no logical state is refused, because no transition starts there: set a mapped Status on the board first. A move to the item's current state writes nothing.
 
 ## Identity rules
 

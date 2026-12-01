@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createBoardRegistry } from "./board/registry.js";
 import { createGitHubClient } from "./github/client.js";
 import { registerReadTools } from "./tools/read.js";
+import { registerWriteTools } from "./tools/write.js";
 
 const { name, version } = JSON.parse(
 	readFileSync(new URL("../package.json", import.meta.url), "utf8"),
@@ -14,6 +15,8 @@ export function createServer(): McpServer {
 		{ capabilities: { tools: {} } },
 	);
 	const client = createGitHubClient();
-	registerReadTools(server, { client, registry: createBoardRegistry(client) });
+	const context = { client, registry: createBoardRegistry(client) };
+	registerReadTools(server, context);
+	registerWriteTools(server, context);
 	return server;
 }

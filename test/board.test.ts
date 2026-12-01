@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { noBoardLoaded } from "../src/board/registry.js";
 import { createServer } from "../src/server.js";
 import { answer } from "../src/tools/respond.js";
@@ -19,10 +19,11 @@ interface Call {
 	auth: string | undefined;
 	operation: string | undefined;
 	variables: Record<string, unknown> | undefined;
+	time: number;
 }
 
 type Reply = { status: number; body?: unknown };
-type Route = (call: Call) => Reply;
+type Route = (call: Call) => Reply | Promise<Reply>;
 
 type ExecFileCallback = (error: unknown, stdout: string) => void;
 const execFileMock = vi.mocked(
@@ -89,8 +90,9 @@ function fake(
 			auth: new Headers(init?.headers)
 				.get("authorization")
 				?.replace(/^Bearer /, ""),
-			operation: /^query (\w+)/.exec(body?.query ?? "")?.[1],
+			operation: /^(?:query|mutation) (\w+)/.exec(body?.query ?? "")?.[1],
 			variables: body?.variables,
+			time: Date.now(),
 		};
 		calls.push(call);
 		const route =
@@ -101,7 +103,7 @@ function fake(
 			route === undefined
 				? { status: 404, body: { message: "Not Found" } }
 				: typeof route === "function"
-					? route(call)
+					? await route(call)
 					: route;
 		return new Response(
 			reply.body === undefined ? null : JSON.stringify(reply.body),
@@ -976,7 +978,7 @@ describe("get_item", () => {
 		});
 
 		expect(result.json()).toMatchObject({
-			item: { kind: "pull_request", status: null, logical_state: null },
+			item: { kind: "pull_request", status: null, logical_state: "triage" },
 			blocked_by: null,
 			has_open_blockers: null,
 			blockers_error: "only an issue has blockers",
@@ -1129,6 +1131,40 @@ describe("list_items", () => {
 			"acme/api#6",
 			"acme/api#1",
 		]);
+	});
+
+	it("counts an item with no Status as the first state the file lists, by state and by lane", async () => {
+		fake({
+			...routes(),
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+		});
+
+		const triage = await list({ states: ["triage"] });
+		expect(keys(triage)).toEqual(["acme/api#5"]);
+		expect(triage.items[0]).toMatchObject({
+			status: null,
+			logical_state: "triage",
+		});
+		expect(keys(await list({ lane: "lestrade" }))).toEqual(["acme/api#5"]);
+	});
+
+	it("keeps the file's order of states when it picks the first one", async () => {
+		const reordered = acmeBoard.replace(
+			"      triage: Inbox\n      backlog: Backlog\n      development: In progress\n",
+			"      development: In progress\n      triage: Inbox\n      backlog: Backlog\n",
+		);
+		expect(reordered).not.toBe(acmeBoard);
+		fake({
+			...routes(),
+			rest: { [settingsRoute("acme")]: contents(settingsFile(reordered)) },
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+		});
+
+		expect(keys(await list({ states: ["development"] }))).toEqual([
+			"acme/api#5",
+			"acme/api#1",
+		]);
+		expect(keys(await list({ states: ["triage"] }))).toEqual([]);
 	});
 
 	it("matches status columns in any case, and null as no status", async () => {
@@ -1544,8 +1580,7 @@ describe("describe_board", () => {
 				identity: null,
 				mode: null,
 				login: null,
-				error:
-					"lestrade: the App of lone-app is not installed for acme, and the role names no token fallback",
+				error: "the identity of lestrade is not available",
 			}),
 			expect.objectContaining({
 				name: "watson",
@@ -1558,6 +1593,31 @@ describe("describe_board", () => {
 		expectNoSecret(result.text);
 		expect(result.text).not.toContain(installationToken);
 		expect(result.text).not.toContain(pem.split("\n")[1]);
+	});
+
+	it("says only that an identity is not available, never which variable is unset", async () => {
+		fake({
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(acmeBoard).replace(
+						"env: REVIEW_TOKEN",
+						"env: PROBED_VARIABLE",
+					),
+				),
+				"GET /user": userRoute,
+			},
+		});
+
+		const result = await call("describe_board", { owner: "acme" });
+
+		expect(result.json().boards[0].roles[2]).toMatchObject({
+			name: "holmes",
+			identity: null,
+			login: null,
+			error: "the identity of holmes is not available",
+		});
+		expect(result.text).not.toContain("PROBED_VARIABLE");
+		expect(result.text).not.toContain("environment variable");
 	});
 
 	it("tells whether a board serves a repository", async () => {
@@ -1618,6 +1678,822 @@ describe("tool errors", () => {
 				{ type: "text", text: "the tool stopped on an unexpected error" },
 			],
 			isError: true,
+		});
+	});
+});
+
+describe("write tools", () => {
+	const now = Date.parse("2026-12-01T12:00:00.000Z");
+	const minutes = (count: number) => count * 60_000;
+	const fieldIds: Record<string, string> = {
+		F_status: "Status",
+		F_by: "Claimed by",
+		F_at: "Claimed at",
+	};
+	const columns = ["Inbox", "Backlog", "In progress", "In review", "Done"];
+
+	const writeCatalog = (
+		fields: { id: string; name: string; dataType: string }[] = [
+			{ id: "F_by", name: "Claimed by", dataType: "TEXT" },
+			{ id: "F_at", name: "Claimed at", dataType: "TEXT" },
+		],
+		options = columns,
+	): Reply => ({
+		status: 200,
+		body: {
+			data: {
+				node: {
+					fields: {
+						totalCount: fields.length + 1,
+						nodes: [
+							{
+								id: "F_status",
+								name: "Status",
+								dataType: "SINGLE_SELECT",
+								options: options.map((name) => ({ id: `opt-${name}`, name })),
+							},
+							...fields,
+						],
+					},
+				},
+			},
+		},
+	});
+
+	function board(
+		initial: Record<string, string | undefined> = { Status: "In progress" },
+		catalog: Reply = writeCatalog(),
+		beforeWrite: (
+			variables: Record<string, unknown>,
+		) => Promise<Reply | undefined> | Reply | undefined = () => undefined,
+	) {
+		const values = { ...initial };
+		const written = (key: string): Reply => ({
+			status: 200,
+			body: { data: { [key]: { projectV2Item: { id: "PVTI_7" } } } },
+		});
+		const fieldNodes = () =>
+			Object.entries(values).flatMap(([field, value]): unknown[] =>
+				value === undefined
+					? []
+					: field === "Status"
+						? [statusValue(value)]
+						: [
+								{
+									__typename: "ProjectV2ItemFieldTextValue",
+									text: value,
+									field: { name: field },
+								},
+							],
+			);
+		const { calls } = fake({
+			rest: { [settingsRoute("acme")]: contents(settingsFile(acmeBoard)) },
+			graphql: {
+				ResolveItem: ({ variables = {} }) =>
+					variables.number !== 7
+						? {
+								status: 200,
+								body: { data: { repository: { issueOrPullRequest: null } } },
+							}
+						: variables.name !== "api"
+							? resolved(issue("acme/web", 7), [])
+							: resolved(issue("acme/api", 7), [acmeProjectItem(fieldNodes())]),
+				FieldCatalog: catalog,
+				SetFieldValue: async ({ variables = {} }) => {
+					const refused = await beforeWrite(variables);
+					if (refused !== undefined) return refused;
+					const value = variables.value as {
+						text?: string;
+						singleSelectOptionId?: string;
+					};
+					values[fieldIds[String(variables.field)] ?? ""] =
+						value.text ?? value.singleSelectOptionId?.replace(/^opt-/, "");
+					return written("updateProjectV2ItemFieldValue");
+				},
+				ClearFieldValue: ({ variables = {} }) => {
+					values[fieldIds[String(variables.field)] ?? ""] = undefined;
+					return written("clearProjectV2ItemFieldValue");
+				},
+			},
+		});
+		const writes = () =>
+			calls.filter(
+				(entry) =>
+					entry.operation === "SetFieldValue" ||
+					entry.operation === "ClearFieldValue",
+			);
+		return { values, calls, writes };
+	}
+
+	async function settled<T>(pending: Promise<T>): Promise<T> {
+		let done = false;
+		void pending.finally(() => {
+			done = true;
+		});
+		while (!done) await vi.advanceTimersByTimeAsync(250);
+		return pending;
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "Date", "performance"] });
+		vi.setSystemTime(now);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	describe("claim_item", () => {
+		it("writes the claim fields, waits for the claim to settle, then reads it back", async () => {
+			const { calls, values } = board();
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			const answer = result.json();
+			expect(answer).toEqual({
+				claimed: true,
+				item: "acme/api#7",
+				role: "watson",
+				claim: expect.stringMatching(/^watson:[0-9a-f-]{36}$/),
+				claimed_at: "2026-12-01T12:00:00.000Z",
+				message: `Pass the claim ${answer.claim} to release_item to release it.`,
+			});
+			const graphql = calls.filter((entry) => entry.operation !== undefined);
+			expect(graphql.map((entry) => entry.operation)).toEqual([
+				"ResolveItem",
+				"FieldCatalog",
+				"ResolveItem",
+				"SetFieldValue",
+				"SetFieldValue",
+				"ResolveItem",
+			]);
+			expect(graphql[3]).toMatchObject({
+				auth: buildToken,
+				variables: {
+					project: "PVT_acme4",
+					item: "PVTI_7",
+					field: "F_at",
+					value: { text: "2026-12-01T12:00:00.000Z" },
+				},
+			});
+			expect(graphql[4]?.variables).toEqual({
+				project: "PVT_acme4",
+				item: "PVTI_7",
+				field: "F_by",
+				value: { text: answer.claim },
+			});
+			expect((graphql[5]?.time ?? 0) - (graphql[4]?.time ?? 0)).toBe(3_000);
+			expect(values["Claimed at"]).toBe(answer.claimed_at);
+			expect(values["Claimed by"]).toBe(answer.claim);
+			expectNoSecret(result.text);
+		});
+
+		it("leaves one claimant when two roles claim at once, and tells the other who holds it", async () => {
+			const { values, writes } = board();
+			await connect();
+
+			const results = await settled(
+				Promise.all([
+					call("claim_item", { item: "acme/api#7", role: "watson" }),
+					call("claim_item", { item: "acme/api#7", role: "holmes" }),
+				]),
+			);
+
+			const claims = writes().filter(
+				(entry) => entry.variables?.field === "F_by",
+			);
+			expect(claims).toHaveLength(2);
+			expect(claims[0]?.variables?.value).not.toEqual(
+				claims[1]?.variables?.value,
+			);
+			const winners = results.filter((result) => !result.isError);
+			const losers = results.filter((result) => result.isError);
+			expect(winners).toHaveLength(1);
+			expect(losers).toHaveLength(1);
+			const winner = winners[0]?.json();
+			expect(values["Claimed by"]).toBe(winner.claim);
+			const loser = winner.role === "watson" ? "holmes" : "watson";
+			expect(losers[0]?.text).toMatch(
+				new RegExp(
+					`^${loser} lost the claim on acme/api#7: ${winner.role} since ${values["Claimed at"]} holds it, after claiming it at the same time$`,
+				),
+			);
+		});
+
+		it("tells the claimant it lost when the claim is cleared while it settles", async () => {
+			const { values, writes } = board();
+
+			const pending = call("claim_item", {
+				item: "acme/api#7",
+				role: "watson",
+			});
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(writes()).toHaveLength(2);
+			values["Claimed by"] = undefined;
+			const result = await settled(pending);
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toMatch(
+				/^watson lost the claim on acme\/api#7: its claim was cleared while the claim settled$/,
+			);
+		});
+
+		it("refuses a fresh claim, naming its holder, without writing", async () => {
+			const claimedAt = new Date(now - minutes(240)).toISOString();
+			const { writes } = board({
+				Status: "In progress",
+				"Claimed by": "holmes:run-1",
+				"Claimed at": claimedAt,
+			});
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				`acme/api#7 is already claimed by holmes since ${claimedAt}. Release it first if the run that claimed it is no longer alive. A claim goes stale after 240 minutes.`,
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("refuses a claim whose time is unknown, naming a holder that is not a role as written", async () => {
+			const { writes } = board({
+				Status: "In progress",
+				"Claimed by": "jdoe by hand",
+			});
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			expect(result.text).toMatch(
+				/^acme\/api#7 is already claimed by "jdoe by hand"\. Release it first/,
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("takes over a claim older than the stale-claim timeout and says so", async () => {
+			const claimedAt = new Date(now - minutes(240) - 1).toISOString();
+			const { values } = board({
+				Status: "In progress",
+				"Claimed by": "holmes:run-1",
+				"Claimed at": claimedAt,
+			});
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			const answer = result.json();
+			expect(answer).toMatchObject({
+				claimed: true,
+				role: "watson",
+				took_over: {
+					role: "holmes",
+					claim: "holmes:run-1",
+					claimed_at: claimedAt,
+				},
+				message: `watson took over the stale claim of holmes since ${claimedAt}, older than 240 minutes. Pass the claim ${answer.claim} to release_item to release it.`,
+			});
+			expect(values["Claimed by"]).toBe(answer.claim);
+		});
+
+		it.each([
+			["a claim time that cannot be read", "yesterday"],
+			["a claim time an hour ahead", new Date(now + minutes(60)).toISOString()],
+		])("refuses %s as a fresh claim, without writing", async (_case, time) => {
+			const { writes } = board({
+				Status: "In progress",
+				"Claimed by": "holmes:run-1",
+				"Claimed at": time,
+			});
+
+			const result = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				`acme/api#7 is already claimed by holmes since ${time}. Release it first if the run that claimed it is no longer alive. A claim goes stale after 240 minutes.`,
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("reports a claim lost when writing it outlasts the settle window, so only one run claims", async () => {
+			const delay = (ms: number) =>
+				new Promise((resolve) => setTimeout(resolve, ms));
+			const { writes } = board(
+				{ Status: "In progress" },
+				writeCatalog(),
+				async (variables) => {
+					const { text } = variables.value as { text?: string };
+					if (text?.startsWith("holmes:")) await delay(3_500);
+					return undefined;
+				},
+			);
+			await connect();
+
+			const [watson, holmes] = await settled(
+				Promise.all([
+					call("claim_item", { item: "acme/api#7", role: "watson" }),
+					call("claim_item", { item: "acme/api#7", role: "holmes" }),
+				]),
+			);
+
+			expect(
+				writes()
+					.filter((entry) => entry.variables?.field === "F_by")
+					.map((entry) => entry.variables?.value),
+			).toEqual([
+				{ text: expect.stringMatching(/^watson:/) },
+				{ text: expect.stringMatching(/^holmes:/) },
+			]);
+			expect(watson?.json()).toMatchObject({ claimed: true });
+			expect(holmes?.isError).toBe(true);
+			expect(holmes?.text).toMatch(
+				/^holmes lost the claim on acme\/api#7: writing the claim took longer than the 3-second settle window, so it cannot be confirmed\. Its claim holmes:[0-9a-f-]{36} may stay on the item above another run's claim, so do not release it\. It goes stale after 240 minutes\.$/,
+			);
+		});
+
+		it("tells both runs they lost when one run's time sits beside the other's claimant", async () => {
+			const delay = (ms: number) =>
+				new Promise((resolve) => setTimeout(resolve, ms));
+			const { values } = board(
+				{ Status: "In progress" },
+				writeCatalog(),
+				async (variables) => {
+					const { text } = variables.value as { text?: string };
+					if (text?.startsWith("watson:")) await delay(1_000);
+					return undefined;
+				},
+			);
+			await connect();
+
+			const first = call("claim_item", { item: "acme/api#7", role: "watson" });
+			await vi.advanceTimersByTimeAsync(500);
+			const second = call("claim_item", {
+				item: "acme/api#7",
+				role: "holmes",
+			});
+			const results = await settled(Promise.all([first, second]));
+
+			expect(values["Claimed by"]).toMatch(/^watson:/);
+			expect(values["Claimed at"]).toBe(new Date(now + 500).toISOString());
+			for (const result of results.filter((entry) => !entry.isError)) {
+				expect(result.json().claimed_at).toBe(values["Claimed at"]);
+			}
+			expect(results[0]?.text).toBe(
+				`watson lost the claim on acme/api#7: another run that claimed it at the same time overwrote its claim time, so no run holds it. Release it with the claim ${values["Claimed by"]}.`,
+			);
+			expect(results[1]?.text).toBe(
+				`holmes lost the claim on acme/api#7: watson since ${values["Claimed at"]} holds it, after claiming it at the same time`,
+			);
+		});
+
+		it("leaves the item claimable when the time write fails", async () => {
+			let failures = 1;
+			const { values } = board(
+				{ Status: "In progress" },
+				writeCatalog(),
+				(variables) =>
+					variables.field === "F_at" && failures-- > 0
+						? { status: 502, body: { message: "Bad Gateway" } }
+						: undefined,
+			);
+
+			const failed = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+			expect(failed.isError).toBe(true);
+			expect(failed.text).toBe("POST /graphql failed with 502: Bad Gateway");
+			expect(values["Claimed by"]).toBeUndefined();
+
+			const retried = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+			expect(retried.json()).toMatchObject({ claimed: true });
+			expect(values["Claimed by"]).toBe(retried.json().claim);
+		});
+
+		it("refuses a board without the claim fields as text fields, before writing", async () => {
+			const missing = board(
+				{ Status: "In progress" },
+				writeCatalog([{ id: "F_at", name: "Claimed at", dataType: "TEXT" }]),
+			);
+			const noField = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+			expect(noField.text).toBe('the board has no field named "Claimed by"');
+			expect(missing.writes()).toEqual([]);
+
+			await client?.close();
+			client = undefined;
+			const wrongType = board(
+				{ Status: "In progress" },
+				writeCatalog([
+					{ id: "F_by", name: "Claimed by", dataType: "TEXT" },
+					{ id: "F_at", name: "Claimed at", dataType: "DATE" },
+				]),
+			);
+			const dated = await settled(
+				call("claim_item", { item: "acme/api#7", role: "watson" }),
+			);
+			expect(dated.text).toBe(
+				'the board field "Claimed at" is DATE, and it must be TEXT',
+			);
+			expect(wrongType.writes()).toEqual([]);
+		});
+
+		it("refuses an item it cannot place on a board", async () => {
+			board();
+
+			await connect();
+			const results = await Promise.all(
+				["acme/other#1", "acme/api#8", "acme/web#7"].map((item) =>
+					call("claim_item", { item, role: "watson" }),
+				),
+			);
+
+			expect(results.map((result) => result.text)).toEqual([
+				"acme/other is on no configured board",
+				"acme/api has no issue or pull request #8",
+				"acme/web#7 is not on the board acme#4",
+			]);
+			expect(results.every((result) => result.isError)).toBe(true);
+		});
+	});
+
+	describe("release_item", () => {
+		it("clears both claim fields and names the claim it released", async () => {
+			const claimedAt = new Date(now - minutes(5)).toISOString();
+			const { values, writes } = board({
+				Status: "In progress",
+				"Claimed by": "watson:run-1",
+				"Claimed at": claimedAt,
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+			});
+
+			expect(result.json()).toEqual({
+				released: true,
+				item: "acme/api#7",
+				was_claimed: true,
+				held_by: {
+					role: "watson",
+					claim: "watson:run-1",
+					claimed_at: claimedAt,
+				},
+				message: `released the claim of watson since ${claimedAt} on acme/api#7`,
+			});
+			expect(writes().map((entry) => entry.variables)).toEqual([
+				{ project: "PVT_acme4", item: "PVTI_7", field: "F_by" },
+				{ project: "PVT_acme4", item: "PVTI_7", field: "F_at" },
+			]);
+			expect(values["Claimed by"]).toBeUndefined();
+			expect(values["Claimed at"]).toBeUndefined();
+		});
+
+		it("clears the claim it is given while the item still holds it", async () => {
+			const { values, writes } = board({
+				Status: "In progress",
+				"Claimed by": "watson:run-1",
+				"Claimed at": "2026-12-01T11:00:00.000Z",
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+				claim: "watson:run-1",
+			});
+
+			expect(result.json()).toMatchObject({
+				released: true,
+				was_claimed: true,
+				held_by: { claim: "watson:run-1" },
+			});
+			expect(writes()).toHaveLength(2);
+			expect(values["Claimed by"]).toBeUndefined();
+		});
+
+		it.each([
+			["past the stale-claim timeout", minutes(240) + 1],
+			["30 seconds short of the stale-claim timeout", minutes(240) - 30_000],
+		])("leaves its own claim %s in place for takeover", async (_case, age) => {
+			const claimedAt = new Date(now - age).toISOString();
+			const { values, writes } = board({
+				Status: "In progress",
+				"Claimed by": "watson:run-1",
+				"Claimed at": claimedAt,
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+				claim: "watson:run-1",
+			});
+
+			expect(result.json()).toEqual({
+				released: false,
+				item: "acme/api#7",
+				was_claimed: true,
+				held_by: {
+					role: "watson",
+					claim: "watson:run-1",
+					claimed_at: claimedAt,
+				},
+				message:
+					"the claim watson:run-1 on acme/api#7 is stale or within a minute of the 240-minute stale-claim timeout, so it was left in place for another run to take over",
+			});
+			expect(writes()).toEqual([]);
+			expect(values["Claimed by"]).toBe("watson:run-1");
+		});
+
+		it("clears its own claim just over a minute short of the stale-claim timeout", async () => {
+			const { values } = board({
+				Status: "In progress",
+				"Claimed by": "watson:run-1",
+				"Claimed at": new Date(now - minutes(239) + 1).toISOString(),
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+				claim: "watson:run-1",
+			});
+
+			expect(result.json()).toMatchObject({ released: true });
+			expect(values["Claimed by"]).toBeUndefined();
+		});
+
+		it("leaves a claim in place that another run took over", async () => {
+			const { values, writes } = board({
+				Status: "In progress",
+				"Claimed by": "holmes:run-2",
+				"Claimed at": "2026-12-01T11:00:00.000Z",
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+				claim: "watson:run-1",
+			});
+
+			expect(result.json()).toEqual({
+				released: false,
+				item: "acme/api#7",
+				was_claimed: true,
+				held_by: {
+					role: "holmes",
+					claim: "holmes:run-2",
+					claimed_at: "2026-12-01T11:00:00.000Z",
+				},
+				message:
+					"acme/api#7 is claimed by holmes since 2026-12-01T11:00:00.000Z, not by the claim watson:run-1, so the claim was left in place",
+			});
+			expect(writes()).toEqual([]);
+			expect(values["Claimed by"]).toBe("holmes:run-2");
+		});
+
+		it("answers released false for a claim on an item that is not claimed", async () => {
+			const { writes } = board();
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+				claim: "watson:run-1",
+			});
+
+			expect(result.json()).toMatchObject({
+				released: false,
+				was_claimed: false,
+				held_by: null,
+				message:
+					"acme/api#7 is not claimed, so the claim watson:run-1 is not on it",
+			});
+			expect(writes()).toEqual([]);
+		});
+
+		it("succeeds on an unclaimed item, again and again, without writing", async () => {
+			const { writes, calls } = board();
+
+			const first = await call("release_item", {
+				item: "acme/api#7",
+				role: "holmes",
+			});
+			const second = await call("release_item", {
+				item: "acme/api#7",
+				role: "holmes",
+			});
+
+			for (const result of [first, second]) {
+				expect(result.json()).toEqual({
+					released: true,
+					item: "acme/api#7",
+					was_claimed: false,
+					held_by: null,
+					message: "acme/api#7 was not claimed",
+				});
+			}
+			expect(writes()).toEqual([]);
+			expect(
+				calls
+					.filter((entry) => entry.operation !== undefined)
+					.map((entry) => entry.operation),
+			).toEqual([
+				"ResolveItem",
+				"FieldCatalog",
+				"ResolveItem",
+				"ResolveItem",
+				"FieldCatalog",
+				"ResolveItem",
+			]);
+		});
+
+		it("clears a claim time left without a claimant, and reports no claim", async () => {
+			const { writes } = board({
+				Status: "In progress",
+				"Claimed at": "2026-11-30T00:00:00.000Z",
+			});
+
+			const result = await call("release_item", {
+				item: "acme/api#7",
+				role: "watson",
+			});
+
+			expect(result.json()).toMatchObject({ was_claimed: false });
+			expect(writes().map((entry) => entry.variables?.field)).toEqual(["F_at"]);
+		});
+	});
+
+	describe("move_item", () => {
+		it("sets the board's own Status column for an allowed move", async () => {
+			const { values, writes } = board({ Status: "Backlog" });
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "development",
+			});
+
+			expect(result.json()).toEqual({
+				moved: true,
+				item: "acme/api#7",
+				from: "backlog",
+				to: "development",
+				status: "In progress",
+			});
+			expect(writes()).toEqual([
+				expect.objectContaining({
+					auth: buildToken,
+					variables: {
+						project: "PVT_acme4",
+						item: "PVTI_7",
+						field: "F_status",
+						value: { singleSelectOptionId: "opt-In progress" },
+					},
+				}),
+			]);
+			expect(values.Status).toBe("In progress");
+		});
+
+		it("takes the board's column name in any case", async () => {
+			const { values } = board();
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "in REVIEW",
+			});
+
+			expect(result.json()).toMatchObject({
+				moved: true,
+				from: "development",
+				to: "review",
+			});
+			expect(values.Status).toBe("In review");
+		});
+
+		it("refuses a move the role's transitions do not allow, naming the moves it may make", async () => {
+			const { writes } = board();
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "done",
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"watson may not move acme/api#7 from development to done. From development, watson may move it to review.",
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("says so when the role may make no move from the item's state", async () => {
+			const { writes } = board();
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "lestrade",
+				to: "review",
+			});
+
+			expect(result.text).toBe(
+				"lestrade may not move acme/api#7 from development to review. lestrade may make no move from development.",
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("moves an item with no Status from the board's first state", async () => {
+			const { values } = board({});
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "lestrade",
+				to: "backlog",
+			});
+
+			expect(result.json()).toEqual({
+				moved: true,
+				item: "acme/api#7",
+				from: "triage",
+				to: "backlog",
+				status: "Backlog",
+			});
+			expect(values.Status).toBe("Backlog");
+		});
+
+		it("refuses to move an item whose Status maps to no state", async () => {
+			const { writes } = board({ Status: "Icebox" });
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "lestrade",
+				to: "backlog",
+			});
+
+			expect(result.text).toBe(
+				'acme/api#7 is in the Status column "Icebox", which maps to no state on acme#4, so no role may move it. Set a mapped Status on the board first.',
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("refuses a target that is no state or column, listing the states", async () => {
+			board();
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "shipping",
+			});
+
+			expect(result.text).toBe(
+				'the board acme#4 has no state or Status column named "shipping". Its states are triage, backlog, development, review, done.',
+			);
+		});
+
+		it("writes nothing for a move to the item's own state", async () => {
+			const { writes } = board();
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "holmes",
+				to: "In progress",
+			});
+
+			expect(result.json()).toEqual({
+				moved: false,
+				item: "acme/api#7",
+				from: "development",
+				to: "development",
+				status: "In progress",
+				message: "acme/api#7 is already in development",
+			});
+			expect(writes()).toEqual([]);
+		});
+
+		it("refuses a board with no Status option for the target column", async () => {
+			const { writes } = board(
+				{ Status: "In progress" },
+				writeCatalog(undefined, ["Backlog", "In progress"]),
+			);
+
+			const result = await call("move_item", {
+				item: "acme/api#7",
+				role: "watson",
+				to: "review",
+			});
+
+			expect(result.text).toBe(
+				'the board acme#4 has no Status option matching "In review"',
+			);
+			expect(writes()).toEqual([]);
 		});
 	});
 });
