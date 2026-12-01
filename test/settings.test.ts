@@ -209,6 +209,39 @@ describe("parseSettings with a valid file", () => {
 		expect(settings.roles.holmes).not.toHaveProperty("lane");
 	});
 
+	it("takes a board's fields map and leaves it out when the file does", () => {
+		const settings = parseSettings(
+			edited((doc) => {
+				doc.setIn(["boards", 0, "fields"], {
+					priority: "WSJF",
+					business_value: "Business Value",
+					time_criticality: "Time Sensitive",
+					risk_reduction: "Risk Reduction",
+					job_size: "Size",
+				});
+			}),
+		);
+
+		expect(settings.boards[0]?.fields).toEqual({
+			priority: "WSJF",
+			business_value: "Business Value",
+			time_criticality: "Time Sensitive",
+			risk_reduction: "Risk Reduction",
+			job_size: "Size",
+		});
+		expect(settings.boards[1]).not.toHaveProperty("fields");
+	});
+
+	it("takes a fields map that leaves the priority out", () => {
+		const settings = parseSettings(
+			edited((doc) => {
+				doc.setIn(["boards", 0, "fields"], { job_size: "Size" });
+			}),
+		);
+
+		expect(settings.boards[0]?.fields).toEqual({ job_size: "Size" });
+	});
+
 	it("makes the token login optional", () => {
 		const settings = parseSettings(
 			edited((doc) => {
@@ -760,6 +793,97 @@ describe("parseSettings across boards and roles", () => {
 		]);
 	});
 
+	it("refuses an unknown logical field and a blank or non-text field name", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "fields"], {
+						priority: " ",
+						job_size: 3,
+						wsjf: "WSJF",
+					});
+				}),
+			),
+		).toEqual([
+			"boards[0].fields.priority: Too small: expected string to have >=1 characters",
+			"boards[0].fields.job_size: Invalid input: expected string, received number",
+			"boards[0].fields: unknown key wsjf",
+		]);
+	});
+
+	it("refuses a fields map that is not a map", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "fields"], ["Priority"]);
+				}),
+			),
+		).toEqual([
+			"boards[0].fields: Invalid input: expected object, received array",
+		]);
+	});
+
+	it("refuses two logical fields that name one board field in any case", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "fields"], {
+						priority: "WSJF",
+						business_value: "wsjf",
+					});
+				}),
+			),
+		).toEqual([
+			"boards[0].fields.business_value: another logical field already names this board field",
+		]);
+	});
+
+	it("refuses a logical field that names the default priority field when the map leaves priority out", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "fields"], { job_size: "Priority" });
+				}),
+			),
+		).toEqual([
+			"boards[0].fields.job_size: another logical field already names this board field",
+		]);
+	});
+
+	it("lets a logical field name Priority when the map names another priority field", () => {
+		const settings = parseSettings(
+			edited((doc) => {
+				doc.setIn(["boards", 0, "fields"], {
+					priority: "WSJF",
+					job_size: "Priority",
+				});
+			}),
+		);
+
+		expect(settings.boards[0]?.fields).toEqual({
+			priority: "WSJF",
+			job_size: "Priority",
+		});
+	});
+
+	it("refuses a logical field that names the Status field or a claim field", () => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(["boards", 0, "fields"], {
+						priority: "status",
+						job_size: "claimed BY",
+						risk_reduction: "Claimed at",
+					});
+				}),
+			),
+		).toEqual([
+			"boards[0].fields.priority: this is the Status field, which move_item sets",
+			"boards[0].fields.risk_reduction: this is a claim field, which only the claim tools write",
+			"boards[0].fields.job_size: this is a claim field, which only the claim tools write",
+		]);
+	});
+
 	it("refuses a Flare project mapped to a repository no board serves", () => {
 		expect(
 			problemsOf(
@@ -813,6 +937,20 @@ describe("parseSettings with secrets", () => {
 			expectRefused(withColumn(`MY_${secret}`), kind, secret);
 		});
 	}
+
+	it("refuses a token in a fields map entry without repeating it", () => {
+		const error = expectRefused(
+			edited((doc) => {
+				doc.setIn(["boards", 0, "fields"], { priority: githubToken });
+			}),
+			"a GitHub token",
+			githubToken,
+		);
+
+		expect(error.problems).toEqual([
+			"line 13: holds what looks like a GitHub token. Remove it, and name where the secret comes from instead.",
+		]);
+	});
 
 	it("refuses a token split across lines of a plain scalar", () => {
 		const text = valid.replace(

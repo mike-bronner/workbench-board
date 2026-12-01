@@ -13,6 +13,7 @@ import {
 	type Board,
 	BoardError,
 	boardLabel,
+	fieldsOf,
 	laneOf,
 	parseItemKey,
 	statesOf,
@@ -304,6 +305,7 @@ async function describeBoard(client: GitHubClient, board: Board) {
 		settings: board.source,
 		repos: board.config.repos,
 		states: board.config.statuses,
+		fields: fieldsOf(board.config),
 		claim_fields: {
 			by: board.settings.claims.byField,
 			at: board.settings.claims.atField,
@@ -359,7 +361,7 @@ export function registerReadTools(server: McpServer, context: ToolContext) {
 		"describe_board",
 		{
 			description:
-				"Describe the loaded boards: owner and number, repos, the logical-state-to-column map, the claim field names, and each role's kind, lane, identity, identity mode and acting login. With repo, tells whether a board serves that repository.",
+				"Describe the loaded boards: owner and number, repos, the logical-state-to-column map, the fields map from logical field names to board fields with priority filled as Priority when left out, the claim field names, and each role's kind, lane, identity, identity mode and acting login. With repo, tells whether a board serves that repository.",
 			inputSchema: describeInput,
 			annotations: readOnly,
 		},

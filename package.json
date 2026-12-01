@@ -20,12 +20,13 @@
 	"scripts": {
 		"prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
 		"build": "tsc -p tsconfig.build.json",
+		"postbuild": "node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
 		"build:action": "rolldown src/action/index.ts --platform node --format esm --file action/index.js",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "biome check .",
 		"pretest": "npm run build",
 		"test": "vitest run",
-		"prepack": "npm run build"
+		"prepare": "npm run build"
 	},
 	"dependencies": {
 		"@modelcontextprotocol/server": "2.4.0",

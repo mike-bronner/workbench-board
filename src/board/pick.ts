@@ -103,12 +103,13 @@ export async function enrich(
 	itemId: string,
 	role: string,
 	issue: number,
+	priorityField: string,
 ): Promise<Enrichment> {
 	const node = parsed(
 		enrichmentAnswer,
 		await github.graphql(enrichmentQuery, {
 			item: itemId,
-			priority: "Priority",
+			priority: priorityField,
 		}),
 		"next-item",
 	).node;

@@ -392,7 +392,7 @@ export function registerSetupTools(server: McpServer, context: ToolContext) {
 		"check_setup",
 		{
 			description:
-				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the Priority field, fields with the right name but the wrong type, and the default issue type on an organization. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. Acts as your gh login, so it does not run in CI.",
+				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the priority field, which the fields map names and is Priority by default, fields with the right name but the wrong type, and the default issue type on an organization. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. Acts as your gh login, so it does not run in CI.",
 			inputSchema: checkInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
@@ -402,7 +402,7 @@ export function registerSetupTools(server: McpServer, context: ToolContext) {
 		"setup_board",
 		{
 			description:
-				"Add what an owner's boards are missing: Status columns, keeping every existing option, the claim fields as text, the Priority field as a number, and the default issue type on an organization. Never renames, retypes or deletes anything, and refuses without a change when a field has the right name but the wrong type. A second run changes nothing and says so. Acts as your gh login, so it does not run in CI.",
+				"Add what an owner's boards are missing: Status columns, keeping every existing option, the claim fields as text, the priority field the fields map names, Priority by default, as a number, and the default issue type on an organization. Never renames, retypes or deletes anything, and refuses without a change when a field has the right name but the wrong type. A second run changes nothing and says so. Acts as your gh login, so it does not run in CI.",
 			inputSchema: setupInput,
 			annotations: {
 				readOnlyHint: false,

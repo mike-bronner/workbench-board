@@ -328,6 +328,7 @@ describe("propose_settings", () => {
 			watson: ["backlog", "development"],
 			holmes: ["review"],
 		});
+		expect(proposal.fields).toEqual({ "acme#4": { priority: "Priority" } });
 		expect(proposal.inputs_needed).toEqual([
 			"identities.build-app.appId",
 			"identities.review-app.appId",
@@ -638,6 +639,26 @@ describe("propose_settings", () => {
 		expect(parseSettings(result.file).roles.watson?.lane).toEqual([
 			"development",
 		]);
+	});
+
+	it("shows the fields map an edited proposal names", async () => {
+		fake();
+		const edited = structuredClone(accepted);
+		Object.assign(edited.boards[0], {
+			fields: { priority: "WSJF", job_size: "Size" },
+		});
+
+		const result = (
+			await call("propose_settings", { owner: "acme", proposal: edited })
+		).json();
+
+		expect(result.fields).toEqual({
+			"acme#4": { priority: "WSJF", job_size: "Size" },
+		});
+		expect(parseSettings(result.file).boards[0]?.fields).toEqual({
+			priority: "WSJF",
+			job_size: "Size",
+		});
 	});
 
 	it("refuses an invalid edited proposal with the loader's messages", async () => {

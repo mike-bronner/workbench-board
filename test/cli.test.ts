@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -10,6 +11,7 @@ const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as {
 	name: string;
 	version: string;
 	bin: Record<string, string>;
+	scripts: Record<string, string>;
 };
 const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 
@@ -44,11 +46,15 @@ afterEach(async () => {
 	client = undefined;
 });
 
-async function connect(options: ConstructorParameters<typeof Client>[1]) {
+async function connect(
+	options: ConstructorParameters<typeof Client>[1],
+	command: ConstructorParameters<typeof StdioClientTransport>[0] = {
+		command: process.execPath,
+		args: [cli],
+	},
+) {
 	client = new Client({ name: "cli-test", version: "0.0.0" }, options);
-	await client.connect(
-		new StdioClientTransport({ command: process.execPath, args: [cli] }),
-	);
+	await client.connect(new StdioClientTransport(command));
 	return client;
 }
 
@@ -75,6 +81,31 @@ describe("workbench-board CLI over stdio", () => {
 			version: pkg.version,
 		});
 		expect(toolNames(await connected.listTools())).toEqual(tools);
+	});
+});
+
+describe("workbench-board package", () => {
+	it.skipIf(process.platform === "win32")(
+		"runs the built CLI as its own executable",
+		async () => {
+			expect(statSync(cli).mode & 0o111).toBe(0o111);
+
+			const connected = await connect(
+				{ versionNegotiation: { mode: "legacy" } },
+				{
+					command: cli,
+					args: [],
+					env: { PATH: dirname(process.execPath) },
+				},
+			);
+
+			expect(toolNames(await connected.listTools())).toEqual(tools);
+		},
+	);
+
+	it("builds in prepare, so an install from a git ref has the CLI", () => {
+		expect(pkg.scripts.prepare).toBe("npm run build");
+		expect(pkg.scripts.postbuild).toContain("chmodSync('dist/cli.js', 0o755)");
 	});
 });
 

@@ -403,13 +403,17 @@ function expectNoCredentialSource(text: string) {
 	}
 }
 
+const withPriority = (field: string) =>
+	`${acmeBoard}\n    fields:\n      priority: ${field}`;
+
 const acmeSetup = (
 	state: BoardState,
 	extra: Record<string, Reply | Route> = {},
+	settings = settingsFile(acmeBoard),
 ) =>
 	fake({
 		rest: {
-			[settingsRoute("acme")]: contents(settingsFile(acmeBoard)),
+			[settingsRoute("acme")]: contents(settings),
 			"GET /user": userRoute,
 		},
 		graphql: {
@@ -475,6 +479,62 @@ describe("check_setup", () => {
 			variables: { owner: "acme", number: 4 },
 		});
 		expectNoCredentialSource(result.text);
+	});
+
+	it("requires the priority field the fields map names, and no field named Priority", async () => {
+		acmeSetup(partialBoard(), {}, settingsFile(withPriority("Estimate")));
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.missing.fields).toEqual([
+			{ name: "Claimed by", type: "TEXT" },
+			{ name: "Claimed at", type: "TEXT" },
+		]);
+		expect(board.conflicts).toEqual([]);
+	});
+
+	it("reports a mapped priority field with the wrong type", async () => {
+		acmeSetup(partialBoard(), {}, settingsFile(withPriority("Title")));
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.conflicts).toEqual([
+			'the board field "Title" is TITLE, and it must be NUMBER',
+		]);
+		expect(board.missing.fields).toEqual([
+			{ name: "Claimed by", type: "TEXT" },
+			{ name: "Claimed at", type: "TEXT" },
+		]);
+	});
+
+	it("lets a claim field be named Priority when the fields map names another priority field", async () => {
+		const { calls } = fake({
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(
+						withPriority("Estimate"),
+						roles.replace("claims:\n", "claims:\n  byField: priority\n"),
+					),
+				),
+				"GET /user": userRoute,
+			},
+			graphql: {
+				...boardRoutes(partialBoard()),
+				ProjectId: projectReply("PVT_acme4"),
+			},
+		});
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.conflicts).toEqual([]);
+		expect(board.missing.fields).toEqual([
+			{ name: "priority", type: "TEXT" },
+			{ name: "Claimed at", type: "TEXT" },
+		]);
+		expect(mutations(calls)).toEqual([]);
 	});
 
 	it("reports a field with the right name but the wrong type, and one named in another case", async () => {
@@ -1326,6 +1386,22 @@ describe("setup_board", () => {
 			expect(mutations(calls)).toEqual([]);
 		});
 	}
+
+	it("creates the priority field the fields map names as a number", async () => {
+		const state = completeBoard();
+		const { calls } = acmeSetup(state, {}, settingsFile(withPriority("WSJF")));
+
+		const result = (await call("setup_board", { owner: "acme" })).json();
+
+		expect(result.boards[0].added.fields).toEqual([
+			{ name: "WSJF", type: "NUMBER" },
+		]);
+		expect(
+			mutations(calls)
+				.filter((entry) => entry.operation === "CreateBoardField")
+				.map((entry) => entry.variables),
+		).toEqual([{ project: "PVT_acme4", name: "WSJF", type: "NUMBER" }]);
+	});
 
 	it("acts as the gh login it is given", async () => {
 		const { calls } = acmeSetup(completeBoard());

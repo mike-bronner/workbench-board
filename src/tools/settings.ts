@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { BoardError, laneOf, same } from "../board/model.js";
+import { BoardError, fieldsOf, laneOf, same } from "../board/model.js";
 import { surveyBoard } from "../board/survey.js";
 import { settingsRepo } from "../settings/load.js";
 import { buildProposal, checkProposal } from "../settings/propose.js";
@@ -74,6 +74,14 @@ const quoted = (names: string[]) =>
 const plural = (count: number, one: string, many: string) =>
 	count === 1 ? one : many;
 
+const fieldMapsOf = (settings: Settings) =>
+	Object.fromEntries(
+		settings.boards.map((board) => [
+			`${board.owner}#${board.project}`,
+			fieldsOf(board),
+		]),
+	);
+
 const lanesOf = (settings: Settings) =>
 	Object.fromEntries(
 		Object.keys(settings.roles).map((role) => [role, laneOf(settings, role)]),
@@ -96,6 +104,7 @@ async function proposeSettings(
 			owner: ownerName,
 			inputs_needed: needed,
 			lanes: lanesOf(settings),
+			fields: fieldMapsOf(settings),
 			proposal: edited,
 			file,
 			next: nextStep,
@@ -214,6 +223,7 @@ async function proposeSettings(
 		all_items_read: survey.allItemsRead,
 		inputs_needed: needed,
 		lanes: lanesOf(settings),
+		fields: fieldMapsOf(settings),
 		notes,
 		proposal: built.proposal,
 		file,
@@ -243,7 +253,7 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 		"propose_settings",
 		{
 			description:
-				"Propose a settings file for an owner's board from what the board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles with each role's lane, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
+				"Propose a settings file for an owner's board from what the board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles with each role's lane, each board's fields map with its priority field, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
 			inputSchema: proposeInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},

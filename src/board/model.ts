@@ -67,6 +67,18 @@ export function stateOf(board: Board, column: string | null): string | null {
 	return found?.[0] ?? null;
 }
 
+const defaultPriorityField = "Priority";
+
+export function fieldsOf(config: BoardSettings) {
+	return {
+		...config.fields,
+		priority: config.fields?.priority ?? defaultPriorityField,
+	};
+}
+
+export const priorityFieldOf = (board: Board) =>
+	fieldsOf(board.config).priority;
+
 export function claimIsFresh(board: Board, claimedAt: string | null): boolean {
 	const age = Date.now() - Date.parse(claimedAt ?? "");
 	return !(age > board.settings.claims.staleAfterMinutes * 60_000);

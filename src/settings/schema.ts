@@ -47,6 +47,15 @@ const board = z.strictObject({
 	statuses: z.record(name, text).refine((map) => Object.keys(map).length > 0, {
 		error: "map at least one state to a Status column",
 	}),
+	fields: z
+		.strictObject({
+			priority: text.optional(),
+			business_value: text.optional(),
+			time_criticality: text.optional(),
+			risk_reduction: text.optional(),
+			job_size: text.optional(),
+		})
+		.optional(),
 });
 
 const role = z.strictObject({
@@ -114,6 +123,29 @@ export const settingsSchema = z
 						);
 					}
 					columns.add(column.toLowerCase());
+				}
+
+				const claimFields = [settings.claims.byField, settings.claims.atField];
+				const given: Record<string, string> = entry.fields ?? {};
+				const fieldNames = new Set(
+					given.priority === undefined ? ["priority"] : [],
+				);
+				for (const [logical, field] of Object.entries(given)) {
+					const path = ["boards", index, "fields", logical];
+					const folded = field.toLowerCase();
+					if (fieldNames.has(folded)) {
+						issue(path, "another logical field already names this board field");
+					}
+					fieldNames.add(folded);
+					if (folded === "status") {
+						issue(path, "this is the Status field, which move_item sets");
+					}
+					if (claimFields.some((claim) => claim.toLowerCase() === folded)) {
+						issue(
+							path,
+							"this is a claim field, which only the claim tools write",
+						);
+					}
 				}
 
 				entry.repos.forEach((fullName, repoIndex) => {

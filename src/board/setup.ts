@@ -3,7 +3,13 @@ import type { GitHubApi } from "../github/client.js";
 import { GitHubError } from "../github/http.js";
 import { defaultIssueType } from "./issues.js";
 import { parsed } from "./items.js";
-import { type Board, BoardError, boardLabel, same } from "./model.js";
+import {
+	type Board,
+	BoardError,
+	boardLabel,
+	priorityFieldOf,
+	same,
+} from "./model.js";
 
 export interface RequiredField {
 	name: string;
@@ -38,7 +44,6 @@ export class UnconfirmedChange extends GitHubError {
 }
 
 const statusField = "Status";
-const priorityField = "Priority";
 const newOptionColor = "GRAY";
 
 const boardQuery = `query SetupBoard($owner: String!, $number: Int!) {
@@ -159,7 +164,7 @@ function requiredFields(board: Board): RequiredField[] {
 	const fields = [
 		{ name: byField, type: "TEXT" },
 		{ name: atField, type: "TEXT" },
-		{ name: priorityField, type: "NUMBER" },
+		{ name: priorityFieldOf(board), type: "NUMBER" },
 	];
 	return fields.filter(
 		(field, index) =>
@@ -229,7 +234,7 @@ export async function inspectBoard(
 	const { byField, atField } = board.settings.claims;
 	const clashing = new Set<string>();
 	for (const claim of [byField, atField]) {
-		for (const fixed of [statusField, priorityField]) {
+		for (const fixed of [statusField, priorityFieldOf(board)]) {
 			if (same(claim, fixed)) {
 				clashing.add(claim);
 				conflicts.push(

@@ -27,6 +27,7 @@ import {
 	itemKey,
 	movesFrom,
 	parseItemKey,
+	priorityFieldOf,
 	same,
 	stateNamed,
 	statesOf,
@@ -482,13 +483,14 @@ async function issueWrites(
 	};
 	const key = parseItemKey(item.key);
 	const { type, priority } = requested;
+	const priorityField = priorityFieldOf(board);
 	return {
 		...(priority === undefined
 			? {}
 			: {
 					priority: await outcome(async () =>
 						priority === null
-							? "skipped: the board Priority was not set to a number"
+							? `skipped: the board ${priorityField} was not set to a number`
 							: applyIssuePriority(github, key, item.content_id, priority),
 					),
 				}),
@@ -507,6 +509,7 @@ async function updateFields(
 	const { board, github, resolved } = await target(context, input);
 	const catalog = await fieldCatalog(github, resolved.projectId);
 	const { byField, atField } = board.settings.claims;
+	const priorityField = priorityFieldOf(board);
 	const applied: {
 		field: string;
 		type: string;
@@ -537,7 +540,7 @@ async function updateFields(
 				);
 			}
 			seen.add(field.id);
-			if (same(field.name, "Priority")) requested.priority = null;
+			if (same(field.name, priorityField)) requested.priority = null;
 			if (same(field.name, "Status")) {
 				throw new BoardError(
 					'the field "Status" is set by move_item, which checks the role\'s transitions',
@@ -556,7 +559,7 @@ async function updateFields(
 			const write = fieldWrite(field, value);
 			await setFieldValue(github, resolved, field, write.input);
 			applied.push({ field: field.name, type: field.type, value: write.shown });
-			if (same(field.name, "Priority") && typeof write.shown === "number") {
+			if (same(field.name, priorityField) && typeof write.shown === "number") {
 				requested.priority = write.shown;
 			}
 		} catch (error) {
@@ -627,7 +630,7 @@ export function registerWriteTools(server: McpServer, context: ToolContext) {
 		"update_fields",
 		{
 			description:
-				"Set or clear board fields of an item by field name in any case: text, number, date, single select by option name or id, and iteration by title or id. Each field succeeds or fails on its own, in applied and errors. Status and the claim fields are refused. On an issue in an organization's repository, a numeric Priority also sets the issue's own Priority field by WSJF bucket (13 and up Urgent, 6 High, 3 Medium, below 3 Low), and the issue type is set to Type when named, or to PBI when the issue has none. These issue writes are best effort, never fail the board writes, and are reported in issue.",
+				"Set or clear board fields of an item by field name in any case: text, number, date, single select by option name or id, and iteration by title or id. Each field succeeds or fails on its own, in applied and errors. Status and the claim fields are refused. On an issue in an organization's repository, a number in the board's priority field, which the fields map names and is Priority by default, also sets the issue's own Priority field by WSJF bucket (13 and up Urgent, 6 High, 3 Medium, below 3 Low), and the issue type is set to Type when named, or to PBI when the issue has none. These issue writes are best effort, never fail the board writes, and are reported in issue.",
 			inputSchema: fieldsInput,
 			annotations: { ...write, destructiveHint: true, idempotentHint: true },
 		},

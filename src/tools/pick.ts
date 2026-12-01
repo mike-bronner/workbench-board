@@ -1,7 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { type LaneItem, listLaneItems } from "../board/items.js";
-import { BoardError, claimIsFresh, laneOf, statesOf } from "../board/model.js";
+import {
+	BoardError,
+	claimIsFresh,
+	laneOf,
+	priorityFieldOf,
+	statesOf,
+} from "../board/model.js";
 import { enrich } from "../board/pick.js";
 import type { GitHubApi } from "../github/client.js";
 import { owner, selectBoards, type ToolContext } from "./read.js";
@@ -28,6 +34,7 @@ const pickInput = z.object({
 
 interface Candidate {
 	github: GitHubApi;
+	priorityField: string;
 	entry: LaneItem;
 	rank: number;
 	fresh: boolean;
@@ -46,6 +53,7 @@ async function enriched(candidate: Candidate, role: string) {
 				item.item_id,
 				role,
 				item.number,
+				candidate.priorityField,
 			),
 		};
 	} catch (error) {
@@ -142,6 +150,7 @@ async function nextItems(
 					: [
 							{
 								github,
+								priorityField: priorityFieldOf(board),
 								entry,
 								rank: ordered.length - 1 - ordered.indexOf(state),
 								fresh,
@@ -184,7 +193,7 @@ export function registerPickTools(server: McpServer, context: ToolContext) {
 		"next_items",
 		{
 			description:
-				"Pick the next issues a role should work from its lane across the loaded boards. Sets aside items with a fresh claim before reading them live, unless include_claimed is true; a stale claim counts as unclaimed. Reads each remaining candidate's Priority, blockers and linked closing pull requests, and leaves out an item whose blockers are unknown or open, or that has an open linked pull request that is not the role's own. A pull request is the role's own when its head branch starts with <role>/ or a commit has a whole line <Role>-Branch: #<issue> or chore: start work on #<issue>. Orders the states the role works by their distance from the furthest one in its lane, on each item's own board, nearest first, then priority highest first with none last, then oldest first. Items whose reads failed are named in enrichment_errors.",
+				"Pick the next issues a role should work from its lane across the loaded boards. Sets aside items with a fresh claim before reading them live, unless include_claimed is true; a stale claim counts as unclaimed. Reads each remaining candidate's priority from the board field the fields map names, Priority by default, its blockers and linked closing pull requests, and leaves out an item whose blockers are unknown or open, or that has an open linked pull request that is not the role's own. A pull request is the role's own when its head branch starts with <role>/ or a commit has a whole line <Role>-Branch: #<issue> or chore: start work on #<issue>. Orders the states the role works by their distance from the furthest one in its lane, on each item's own board, nearest first, then priority highest first with none last, then oldest first. Items whose reads failed are named in enrichment_errors.",
 			inputSchema: pickInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},

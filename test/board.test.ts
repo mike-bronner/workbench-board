@@ -193,6 +193,9 @@ const soloBoard = `
       review: In review
       done: Done`;
 
+const withFields = (board: string, fields: string) =>
+	`${board}\n    fields:\n${fields}`;
+
 const settingsFile = (...boards: string[]) =>
 	`boards:${boards.join("")}\n${roles}`;
 
@@ -1638,6 +1641,7 @@ describe("describe_board", () => {
 						review: "In review",
 						done: "Done",
 					},
+					fields: { priority: "Priority" },
 					claim_fields: { by: "Claimed by", at: "Claimed at" },
 					stale_claim_minutes: 240,
 					roles: [
@@ -1679,6 +1683,39 @@ describe("describe_board", () => {
 			],
 		});
 		expectNoSecret(result.text);
+	});
+
+	it("describes each board's fields map, filling the priority only where the map leaves it out", async () => {
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme globex" },
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(
+						withFields(acmeBoard, "      priority: WSJF\n      job_size: Size"),
+					),
+				),
+				[settingsRoute("globex")]: contents(
+					settingsFile(
+						withFields(globexBoard, "      business_value: Business Value"),
+					),
+				),
+				"GET /user": userRoute,
+			},
+		});
+
+		const result = await call("describe_board");
+
+		expect(
+			result
+				.json()
+				.boards.map((board: { owner: string; fields: unknown }) => [
+					board.owner,
+					board.fields,
+				]),
+		).toEqual([
+			["acme", { priority: "WSJF", job_size: "Size" }],
+			["globex", { business_value: "Business Value", priority: "Priority" }],
+		]);
 	});
 
 	it("describes a role's named lane, apart from the states its transitions start from", async () => {
@@ -2790,6 +2827,7 @@ describe("comment, review and field tools", () => {
 		{ id: "F_by", name: "Claimed by", dataType: "TEXT" },
 		{ id: "F_at", name: "Claimed at", dataType: "TEXT" },
 		{ id: "F_priority", name: "Priority", dataType: "NUMBER" },
+		{ id: "F_wsjf", name: "WSJF", dataType: "NUMBER" },
 		{ id: "F_notes", name: "Notes", dataType: "TEXT" },
 		{ id: "F_due", name: "Due", dataType: "DATE" },
 		{
@@ -3678,6 +3716,63 @@ describe("comment, review and field tools", () => {
 				expect(operations("SetIssueFieldValue")).toEqual([]);
 			},
 		);
+
+		it("sets the issue Priority from the board field the fields map names", async () => {
+			const { operations } = work({
+				settings: settingsFile(withFields(acmeBoard, "      priority: wsjf")),
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: 20, WSJF: 8 },
+			});
+
+			expect(result.json()).toMatchObject({
+				applied: [
+					{ field: "Priority", value: 20 },
+					{ field: "WSJF", value: 8 },
+				],
+				issue: { priority: "High" },
+			});
+			expect(operations("SetIssueFieldValue")).toEqual([
+				[
+					"SetIssueFieldValue",
+					{ issue: "I_acme/api_7", field: "IF_priority", option: "IFO_High" },
+				],
+			]);
+		});
+
+		it("writes no issue Priority for a board Priority the fields map does not name", async () => {
+			const { operations } = work({
+				settings: settingsFile(withFields(acmeBoard, "      priority: WSJF")),
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { Priority: 20 },
+			});
+
+			expect(result.json().issue).not.toHaveProperty("priority");
+			expect(operations("IssueFields", "SetIssueFieldValue")).toEqual([]);
+		});
+
+		it("names the mapped priority field when it is cleared", async () => {
+			work({
+				settings: settingsFile(withFields(acmeBoard, "      priority: WSJF")),
+			});
+
+			const result = await call("update_fields", {
+				item: "acme/api#7",
+				role: "watson",
+				fields: { WSJF: null },
+			});
+
+			expect(result.json().issue.priority).toBe(
+				"skipped: the board WSJF was not set to a number",
+			);
+		});
 
 		it("skips the issue Priority when the board Priority is cleared", async () => {
 			const { operations } = work();
@@ -5532,6 +5627,30 @@ describe("next_items", () => {
 			],
 			["PickEnrichment", buildToken, { item: "n1", priority: "Priority" }],
 		]);
+	});
+
+	it("reads the priority from the board field the fields map names", async () => {
+		const { calls } = fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "acme" },
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(withFields(acmeBoard, "      priority: WSJF")),
+				),
+			},
+			graphql: {
+				LaneItems: lanePage([backlog("n1", 1)]),
+				PickEnrichment: enrichment({ priority: { number: 9 } }),
+			},
+		});
+
+		const picked = await pick();
+
+		expect(picked.items[0]?.priority).toBe(9);
+		expect(
+			calls
+				.filter((entry) => entry.operation === "PickEnrichment")
+				.map((entry) => entry.variables),
+		).toEqual([{ item: "n1", priority: "WSJF" }]);
 	});
 
 	it("returns one item by default, up to the limit, and refuses a limit outside 1 to 25", async () => {

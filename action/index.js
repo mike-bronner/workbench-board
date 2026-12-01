@@ -5636,7 +5636,14 @@ const board = strictObject({
 	ownerType: _enum(["organization", "user"]),
 	project: id,
 	repos: array(repo).min(1),
-	statuses: record(name$1, text).refine((map) => Object.keys(map).length > 0, { error: "map at least one state to a Status column" })
+	statuses: record(name$1, text).refine((map) => Object.keys(map).length > 0, { error: "map at least one state to a Status column" }),
+	fields: strictObject({
+		priority: text.optional(),
+		business_value: text.optional(),
+		time_criticality: text.optional(),
+		risk_reduction: text.optional(),
+		job_size: text.optional()
+	}).optional()
 });
 const role$1 = strictObject({
 	kind: _enum([
@@ -5690,6 +5697,22 @@ const settingsSchema = strictObject({
 				state
 			], "another state already uses this Status column");
 			columns.add(column.toLowerCase());
+		}
+		const claimFields = [settings.claims.byField, settings.claims.atField];
+		const given = entry.fields ?? {};
+		const fieldNames = new Set(given.priority === void 0 ? ["priority"] : []);
+		for (const [logical, field] of Object.entries(given)) {
+			const path = [
+				"boards",
+				index,
+				"fields",
+				logical
+			];
+			const folded = field.toLowerCase();
+			if (fieldNames.has(folded)) issue(path, "another logical field already names this board field");
+			fieldNames.add(folded);
+			if (folded === "status") issue(path, "this is the Status field, which move_item sets");
+			if (claimFields.some((claim) => claim.toLowerCase() === folded)) issue(path, "this is a claim field, which only the claim tools write");
 		}
 		entry.repos.forEach((fullName, repoIndex) => {
 			const repoKey = fullName.toLowerCase();
