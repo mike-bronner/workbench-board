@@ -5,7 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { claimSpanMs, settleMs } from "../src/board/claims.js";
 import { priorityBucket } from "../src/board/issues.js";
-import { noBoardLoaded } from "../src/board/registry.js";
+import { missingRecheckMs, noBoardLoaded } from "../src/board/registry.js";
 import { CredentialError } from "../src/github/credentials.js";
 import { createServer } from "../src/server.js";
 import { answer, safeMessage } from "../src/tools/respond.js";
@@ -492,6 +492,47 @@ describe("settings loading", () => {
 		expect(result.text).toBe(
 			`${noBoardLoaded}\nThe settings of globex did not load: globex/.github/.workbench-board.yml is not valid settings:\n- the file does not exist`,
 		);
+	});
+
+	it("shows an owner whose settings lookup failed in list_items' settings_errors, between a missing file and a merged one", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let answer: "missing" | "error" | "file" = "missing";
+		fake({
+			env: { ...ciEnv, WORKBENCH_BOARD_OWNERS: "globex" },
+			rest: {
+				[settingsRoute("globex")]: contents(settingsFile(globexBoard)),
+				[settingsRoute("acme")]: () =>
+					answer === "file"
+						? contents(settingsFile(acmeBoard))
+						: answer === "error"
+							? { status: 502, body: { message: "Bad Gateway" } }
+							: { status: 404, body: { message: "Not Found" } },
+			},
+			graphql: { BoardItems: page([]) },
+		});
+
+		await call("describe_board", { repo: "acme/api" });
+		answer = "error";
+		vi.setSystemTime(Date.now() + missingRecheckMs);
+		const failing = (await call("list_items", { role: "watson" })).json();
+		answer = "file";
+		vi.setSystemTime(Date.now() + missingRecheckMs);
+		const listed = (await call("list_items", { role: "watson" })).json();
+		vi.useRealTimers();
+
+		expect(failing.boards).toEqual([{ owner: "globex", number: 12 }]);
+		expect(failing.settings_errors).toEqual([
+			{
+				owner: "acme",
+				error:
+					"GET /repos/acme/.github/contents/.workbench-board.yml failed with 502: Bad Gateway",
+			},
+		]);
+		expect(listed.boards).toEqual([
+			{ owner: "globex", number: 12 },
+			{ owner: "acme", number: 4 },
+		]);
+		expect(listed.settings_errors).toBeUndefined();
 	});
 
 	it("tells the agent that no board is loaded rather than listing nothing", async () => {

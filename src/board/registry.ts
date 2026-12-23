@@ -14,6 +14,8 @@ import { type Board, BoardError, servesRepo } from "./model.js";
 const ownersVariable = "WORKBENCH_BOARD_OWNERS";
 const refsVariable = "WORKBENCH_BOARD_SETTINGS_REFS";
 const settingsTokenVariable = "GITHUB_TOKEN";
+export const missingRecheckMs = 60_000;
+export const missingPerListing = 5;
 
 export interface LoadFailure {
 	owner: string;
@@ -88,12 +90,14 @@ export function createBoardRegistry(
 		}),
 	);
 	const loaded = new Map<string, Promise<Loaded>>();
+	const missing = new Map<string, number>();
 	const refs = Promise.resolve().then(() => settingsRefs ?? namedRefs());
 	refs.catch(() => {});
 
-	const load = (owner: string) =>
-		remember(loaded, owner.toLowerCase(), async () => {
-			const ref = (await refs).get(owner.toLowerCase());
+	const load = (owner: string) => {
+		const key = owner.toLowerCase();
+		const made = remember(loaded, key, async () => {
+			const ref = (await refs).get(key);
 			const source = settingsSource(owner, ref);
 			try {
 				return {
@@ -108,6 +112,22 @@ export function createBoardRegistry(
 				);
 			}
 		});
+		made.then(
+			({ settings }) => {
+				if (loaded.get(key) !== made) return;
+				if (settings !== null) {
+					missing.delete(key);
+					return;
+				}
+				missing.set(key, Date.now());
+				loaded.delete(key);
+			},
+			() => {
+				if (missing.has(key)) missing.set(key, Date.now());
+			},
+		);
+		return made;
+	};
 
 	const named = Promise.resolve().then(() => {
 		const owners = namedOwners();
@@ -140,10 +160,30 @@ export function createBoardRegistry(
 			const required = new Set(
 				(await named).map((owner) => owner.toLowerCase()),
 			);
-			const owners = [...new Set([...required, ...loaded.keys()])];
+			const now = Date.now();
+			const due = new Set(
+				[...missing]
+					.filter(
+						([owner, at]) => !loaded.has(owner) && now - at >= missingRecheckMs,
+					)
+					.sort(([, first], [, second]) => first - second)
+					.slice(0, missingPerListing)
+					.map(([owner]) => owner),
+			);
+			const resting = (owner: string) =>
+				missing.has(owner) && !loaded.has(owner) && !due.has(owner);
+			const known = [...new Set([...required, ...loaded.keys(), ...due])];
+			const owners = known.filter((owner) => !resting(owner));
+			const failures: LoadFailure[] = known
+				.filter((owner) => resting(owner) && required.has(owner))
+				.map((owner) => ({
+					owner,
+					error: new SettingsError(settingsSource(owner), [
+						"the file does not exist",
+					]),
+				}));
 			const results = await Promise.allSettled(owners.map(load));
 			const boards: Board[] = [];
-			const failures: LoadFailure[] = [];
 			results.forEach((result, index) => {
 				const owner = owners[index] ?? "";
 				if (result.status === "rejected") {

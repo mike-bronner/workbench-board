@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parse } from "yaml";
+import { parse, stringify } from "yaml";
 import { createServer } from "../src/server.js";
 import { parseSettings } from "../src/settings/load.js";
 import { mapColumns } from "../src/settings/propose.js";
@@ -232,6 +232,7 @@ describe("propose_settings", () => {
 			{ state: "done", column: "Done", on_board: true },
 		]);
 		expect(proposal.unmapped_columns).toEqual(["Someday"]);
+		expect(proposal).not.toHaveProperty("existing_file_changes");
 		expect(proposal.repos_on_board).toEqual(["acme/api", "acme/web"]);
 		expect(proposal.other_owner_repos).toEqual(["other/lib"]);
 		expect(proposal.all_items_read).toBe(true);
@@ -260,15 +261,17 @@ describe("propose_settings", () => {
 				},
 			},
 		]);
-		for (const entry of calls) {
+		for (const entry of calls.filter((sent) => sent.operation !== undefined)) {
 			expect(entry.query).toContain("items(first: 100, after: $after)");
 		}
 		expect(
-			calls.map(({ operation, variables, auth }) => ({
-				operation,
-				variables,
-				auth,
-			})),
+			calls
+				.filter((entry) => entry.operation === "SurveyBoard")
+				.map(({ operation, variables, auth }) => ({
+					operation,
+					variables,
+					auth,
+				})),
 		).toEqual([
 			{
 				operation: "SurveyBoard",
@@ -295,7 +298,7 @@ describe("propose_settings", () => {
 				mode: "app",
 				appId: null,
 				privateKey: {
-					keychain: { service: "workbench-board", account: "build-app" },
+					keychain: { service: "workbench-board", account: "acme/build-app" },
 					env: "BUILD_APP_KEY",
 				},
 			},
@@ -303,7 +306,7 @@ describe("propose_settings", () => {
 				mode: "app",
 				appId: null,
 				privateKey: {
-					keychain: { service: "workbench-board", account: "review-app" },
+					keychain: { service: "workbench-board", account: "acme/review-app" },
 					env: "REVIEW_APP_KEY",
 				},
 			},
@@ -366,6 +369,43 @@ describe("propose_settings", () => {
 			]),
 		);
 	});
+
+	it.each(["acme", "ACME"])(
+		"names the organization's own Keychain entries when GitHub answers AcMe for %s",
+		async (typed) => {
+			fake({
+				graphql: {
+					SurveyBoard: surveyRoute(
+						"Organization",
+						orgColumns,
+						[{ repos: ["AcMe/api"] }],
+						"AcMe",
+					),
+				},
+			});
+
+			const proposal = (
+				await call("propose_settings", { owner: typed, project: 4 })
+			).json();
+
+			expect(proposal.owner).toBe("AcMe");
+
+			const { identities } = proposal.proposal;
+			expect([
+				identities["build-app"].privateKey,
+				identities["review-app"].privateKey,
+			]).toEqual([
+				{
+					keychain: { service: "workbench-board", account: "acme/build-app" },
+					env: "BUILD_APP_KEY",
+				},
+				{
+					keychain: { service: "workbench-board", account: "acme/review-app" },
+					env: "REVIEW_APP_KEY",
+				},
+			]);
+		},
+	);
 
 	it("offers a file that the loader accepts once both App ids are given", async () => {
 		orgBoard();
@@ -729,7 +769,7 @@ describe("propose_settings", () => {
 		);
 	});
 
-	it("checks an edited proposal with the loader, reading nothing from GitHub", async () => {
+	it("checks an edited proposal with the loader, and reads only the owner's settings file, which is missing", async () => {
 		const { calls } = fake();
 		const edited = structuredClone(accepted);
 		edited.boards[0].statuses.review = "Code review";
@@ -742,7 +782,11 @@ describe("propose_settings", () => {
 		expect(parseSettings(result.file).boards[0]?.statuses.review).toBe(
 			"Code review",
 		);
-		expect(calls).toEqual([]);
+		expect(result).not.toHaveProperty("existing_file_changes");
+		expect(result).not.toHaveProperty("existing_file_problem");
+		expect(calls.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
+			"GET /repos/acme/.github/contents/.workbench-board.yml",
+		]);
 	});
 
 	it("shows a lane an edited proposal names, beside the lanes its transitions give", async () => {
@@ -871,7 +915,7 @@ describe("propose_settings", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.text).toBe(
-			"pass the board's project number, or a proposal to check",
+			"pass the board's project number, the project numbers of several boards, or a proposal to check",
 		);
 		expect(calls).toEqual([]);
 	});
@@ -885,7 +929,10 @@ describe("propose_settings", () => {
 			login: "admin-two",
 		});
 
-		expect(calls.map((entry) => entry.auth)).toEqual([otherAdminToken]);
+		expect(calls.map((entry) => entry.auth)).toEqual([
+			otherAdminToken,
+			otherAdminToken,
+		]);
 	});
 });
 
@@ -953,6 +1000,1264 @@ const accepted = {
 	},
 	flare: {} as Record<string, string>,
 };
+
+describe("propose_settings for an owner that already has a settings file", () => {
+	const settingsPath = "/repos/acme/.github/contents/.workbench-board.yml";
+
+	function merged(
+		file: object,
+		survey = surveyRoute("Organization", orgColumns, [{ repos: ["acme/api"] }]),
+	) {
+		return fake({
+			graphql: { SurveyBoard: survey },
+			rest: {
+				[`GET ${settingsPath}`]: {
+					status: 200,
+					body: {
+						type: "file",
+						encoding: "base64",
+						content: Buffer.from(stringify(file)).toString("base64"),
+					},
+				},
+			},
+		});
+	}
+
+	const withIdentities = (
+		identities: Record<string, object>,
+		build: string,
+		review: string,
+	) => ({
+		...accepted,
+		identities,
+		roles: {
+			lestrade: { ...accepted.roles.lestrade, identity: build },
+			watson: { ...accepted.roles.watson, identity: build },
+			holmes: { ...accepted.roles.holmes, identity: review },
+		},
+	});
+
+	const keptNote =
+		"The App identities build-app, review-app were kept from the existing settings file of acme, with their App ids, Keychain entries and environment names. Nothing else was taken from that file.";
+
+	it("keeps the App ids, Keychain accounts and environment names of the merged file", async () => {
+		const { calls } = merged(accepted);
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			project: 4,
+			build_app_id: 1002,
+		});
+
+		expect(result.isError).toBe(false);
+		const answer = result.json();
+		expect(answer.proposal.identities).toEqual(accepted.identities);
+		expect(answer.proposal.roles.watson.identity).toBe("build-app");
+		expect(answer.proposal.roles.holmes.identity).toBe("review-app");
+		expect(answer.inputs_needed).toEqual([]);
+		expect(parse(answer.file).identities).toEqual(accepted.identities);
+		expect(answer.notes).toContain(keptNote);
+		const read = calls.find((entry) => entry.path === settingsPath);
+		expect(read).toMatchObject({ method: "GET", search: "", auth: adminToken });
+	});
+
+	const richBoard = (project: number, repos: string[]) => ({
+		...acceptedBoard,
+		project,
+		repos,
+	});
+
+	const rich = {
+		...accepted,
+		boards: [
+			{
+				...richBoard(4, ["acme/api", "acme/web"]),
+				fields: { priority: "WSJF" },
+			},
+			richBoard(7, ["acme/docs"]),
+		],
+		roles: {
+			...accepted.roles,
+			watson: { ...accepted.roles.watson, lane: ["development"] },
+		},
+		claims: { byField: "Owner", atField: "Claimed at", staleAfterMinutes: 60 },
+		flare: { api: "acme/api" },
+	};
+
+	it("names what a proposal for some of the boards drops or changes in the merged file", async () => {
+		merged(rich);
+
+		const answer = (
+			await call("propose_settings", { owner: "acme", project: 4 })
+		).json();
+
+		expect(answer.existing_file_changes).toEqual([
+			"This proposal no longer serves acme/web, which the board acme#4 serves in the existing settings file.",
+			'The board acme#4 maps approved to nothing in the existing settings file and to "Approved" in this proposal.',
+			'The board acme#4 maps backlog to "Ready" in the existing settings file and to "Backlog" in this proposal.',
+			'The board acme#4 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
+			'The board acme#4 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
+			'The board acme#4 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
+			'The board acme#4 names the field priority "WSJF" in the existing settings file and nothing in this proposal.',
+			"The existing settings file has the board acme#7 serve acme/docs, and this proposal leaves the board out. To keep it, pass 7 in projects with the other boards, or add the board to the proposal.",
+			"The role holmes has the transitions review to done, review to development in the existing settings file and review to approved, review to development, review to escalated in this proposal.",
+			"The role lestrade has the transitions triage to backlog in the existing settings file and triage to backlog, triage to escalated in this proposal.",
+			"The role watson has the lane development in the existing settings file and ready, development in this proposal.",
+			"The role watson has the transitions backlog to development, development to review in the existing settings file and ready to development, development to review, development to triage, approved to review, ready to escalated, development to escalated, review to escalated, approved to escalated in this proposal.",
+			'The claims setting byField is "Owner" in the existing settings file and "Claimed by" in this proposal.',
+			"The claims setting staleAfterMinutes is 60 in the existing settings file and 240 in this proposal.",
+			'The Flare map sends "api" to "acme/api" in the existing settings file and to nothing in this proposal.',
+		]);
+		expect(answer.notes).toContain(keptNote);
+	});
+
+	it("names what a proposal with token identities drops or changes in the merged file", async () => {
+		merged(rich);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.existing_file_changes).toEqual([
+			"This proposal no longer serves acme/web, which the board acme#4 serves in the existing settings file.",
+			'The board acme#4 maps approved to nothing in the existing settings file and to "Approved" in this proposal.',
+			'The board acme#4 maps backlog to "Ready" in the existing settings file and to "Backlog" in this proposal.',
+			'The board acme#4 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
+			'The board acme#4 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
+			'The board acme#4 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
+			'The board acme#4 names the field priority "WSJF" in the existing settings file and nothing in this proposal.',
+			"The existing settings file has the board acme#7 serve acme/docs, and this proposal leaves the board out. To keep it, pass 7 in projects with the other boards, or add the board to the proposal.",
+			"This proposal drops the identity build-app of the existing settings file.",
+			"This proposal drops the identity review-app of the existing settings file.",
+			'The role holmes has the identity "review-app" in the existing settings file and "review-token" in this proposal.',
+			"The role holmes has the transitions review to done, review to development in the existing settings file and review to approved, review to development, review to escalated in this proposal.",
+			'The role lestrade has the identity "build-app" in the existing settings file and "build-token" in this proposal.',
+			"The role lestrade has the transitions triage to backlog in the existing settings file and triage to backlog, triage to escalated in this proposal.",
+			'The role watson has the identity "build-app" in the existing settings file and "build-token" in this proposal.',
+			"The role watson has the lane development in the existing settings file and ready, development in this proposal.",
+			"The role watson has the transitions backlog to development, development to review in the existing settings file and ready to development, development to review, development to triage, approved to review, ready to escalated, development to escalated, review to escalated, approved to escalated in this proposal.",
+			'The claims setting byField is "Owner" in the existing settings file and "Claimed by" in this proposal.',
+			"The claims setting staleAfterMinutes is 60 in the existing settings file and 240 in this proposal.",
+			'The Flare map sends "api" to "acme/api" in the existing settings file and to nothing in this proposal.',
+		]);
+	});
+
+	it("names what the merged file loses while a shared repository still has no board", async () => {
+		merged(
+			{
+				...rich,
+				boards: [
+					richBoard(8, ["acme/web"]),
+					richBoard(10, ["acme/data"]),
+					richBoard(3, ["acme/docs"]),
+				],
+				flare: { docs: "acme/docs" },
+			},
+			boardsRoute(crossBoards),
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [8, 10],
+				...appIds,
+			})
+		).json();
+
+		expect(answer.proposal).toBeNull();
+		expect(answer.inputs_needed).toEqual([
+			"repo_boards.acme/importer",
+			"repo_boards.acme/web",
+		]);
+		expect(answer.existing_file_changes).toEqual([
+			'The board acme#8 maps approved to nothing in the existing settings file and to "Approved" in this proposal.',
+			'The board acme#8 maps backlog to "Ready" in the existing settings file and to "Backlog" in this proposal.',
+			'The board acme#8 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
+			'The board acme#8 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
+			'The board acme#8 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
+			'The board acme#10 maps approved to nothing in the existing settings file and to "Approved" in this proposal.',
+			'The board acme#10 maps backlog to "Ready" in the existing settings file and to "Backlog" in this proposal.',
+			'The board acme#10 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
+			'The board acme#10 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
+			'The board acme#10 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
+			"The existing settings file has the board acme#3 serve acme/docs, and this proposal leaves the board out. To keep it, pass 3 in projects with the other boards, or add the board to the proposal.",
+			"The role holmes has the transitions review to done, review to development in the existing settings file and review to approved, review to development, review to escalated in this proposal.",
+			"The role lestrade has the transitions triage to backlog in the existing settings file and triage to backlog, triage to escalated in this proposal.",
+			"The role watson has the lane development in the existing settings file and ready, development in this proposal.",
+			"The role watson has the transitions backlog to development, development to review in the existing settings file and ready to development, development to review, development to triage, approved to review, ready to escalated, development to escalated, review to escalated, approved to escalated in this proposal.",
+			'The claims setting byField is "Owner" in the existing settings file and "Claimed by" in this proposal.',
+			"The claims setting staleAfterMinutes is 60 in the existing settings file and 240 in this proposal.",
+			'The Flare map sends "docs" to "acme/docs" in the existing settings file and to nothing in this proposal.',
+		]);
+	});
+
+	it("says nothing of changes when the proposal reproduces the merged file in full", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: surveyRoute("Organization", orgColumns, [
+					{ repos: ["acme/api"] },
+				]),
+			},
+		});
+		const first = (
+			await call("propose_settings", { owner: "acme", project: 4, ...appIds })
+		).json();
+		merged(first.proposal);
+
+		const again = (
+			await call("propose_settings", { owner: "acme", project: 4 })
+		).json();
+
+		expect(first).not.toHaveProperty("existing_file_changes");
+		expect(again).not.toHaveProperty("existing_file_changes");
+		expect(again.proposal).toEqual(first.proposal);
+		expect(again.file).toBe(first.file);
+		expect(again.notes).toContain(keptNote);
+	});
+
+	it("names what a checked edited proposal drops from the merged file", async () => {
+		const both = {
+			...accepted,
+			boards: [richBoard(4, ["acme/api", "acme/web"])],
+			flare: { api: "acme/api", web: "acme/web" },
+		};
+		merged(both);
+
+		const result = (
+			await call("propose_settings", {
+				owner: "acme",
+				proposal: { ...both, flare: { api: "acme/api" } },
+			})
+		).json();
+
+		expect(result.existing_file_changes).toEqual([
+			'The Flare map sends "web" to "acme/web" in the existing settings file and to nothing in this proposal.',
+		]);
+		expect(result.file).not.toBeNull();
+	});
+
+	it("says nothing of changes when a checked edited proposal matches the merged file", async () => {
+		merged(accepted);
+
+		const result = (
+			await call("propose_settings", { owner: "acme", proposal: accepted })
+		).json();
+
+		expect(result).not.toHaveProperty("existing_file_changes");
+		expect(result).not.toHaveProperty("existing_file_problem");
+	});
+
+	it.each([
+		[
+			"is not valid",
+			{
+				status: 200,
+				body: {
+					type: "file",
+					encoding: "base64",
+					content: Buffer.from("boards: []\n").toString("base64"),
+				},
+			},
+			"This proposal was not compared with the existing settings file of acme, because acme/.github/.workbench-board.yml is not valid settings:",
+		],
+		[
+			"cannot be read",
+			{ status: 502, body: { message: "Bad Gateway" } },
+			"This proposal was not compared with the existing settings file of acme, because GET /repos/acme/.github/contents/.workbench-board.yml failed with 502: Bad Gateway",
+		],
+	])(
+		"still checks an edited proposal when the existing file %s, and says why it was not compared",
+		async (_, reply, problem) => {
+			fake({ rest: { [`GET ${settingsPath}`]: reply } });
+
+			const result = await call("propose_settings", {
+				owner: "acme",
+				proposal: accepted,
+			});
+
+			expect(result.isError).toBe(false);
+			const answer = result.json();
+			expect(answer.existing_file_problem.startsWith(problem)).toBe(true);
+			expect(answer).not.toHaveProperty("existing_file_changes");
+			expect(parseSettings(answer.file).identities).toEqual(
+				accepted.identities,
+			);
+		},
+	);
+
+	it("still checks an edited proposal when the login's token is not available, and names neither the login nor its source", async () => {
+		const { calls } = merged(accepted);
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			proposal: accepted,
+			login: "nobody-here",
+		});
+
+		expect(result.isError).toBe(false);
+		const answer = result.json();
+		expect(answer.existing_file_problem).toBe(
+			"This proposal was not compared with the existing settings file of acme, because the credentials of the setup login are not available",
+		);
+		expect(answer).not.toHaveProperty("existing_file_changes");
+		expect(parseSettings(answer.file).identities).toEqual(accepted.identities);
+		expect(result.text).not.toContain("nobody-here");
+		expect(calls).toEqual([]);
+	});
+
+	it("keeps App identities under the names the merged file's build and review roles use", async () => {
+		const renamed = withIdentities(
+			{
+				"team-build": accepted.identities["build-app"],
+				"team-review": accepted.identities["review-app"],
+			},
+			"team-build",
+			"team-review",
+		);
+		merged(renamed);
+
+		const answer = (
+			await call("propose_settings", { owner: "acme", project: 4 })
+		).json();
+
+		expect(answer.proposal.identities).toEqual(renamed.identities);
+		expect(answer.proposal.roles.lestrade.identity).toBe("team-build");
+		expect(answer.proposal.roles.watson.identity).toBe("team-build");
+		expect(answer.proposal.roles.holmes.identity).toBe("team-review");
+		expect(answer.notes).toContain(
+			"The App identities team-build, team-review were kept from the existing settings file of acme, with their App ids, Keychain entries and environment names. Nothing else was taken from that file.",
+		);
+	});
+
+	it.each([
+		[
+			{ build_app_id: 2002 },
+			"build_app_id 2002 differs from the App id 1002 that the existing settings file of acme gives build-app, whose Keychain entry and environment variable hold that App's key. Leave out build_app_id to keep the existing App, or edit build-app in the proposal and pass it back to check it.",
+		],
+		[
+			{ build_app_id: 1002, review_app_id: 2003 },
+			"review_app_id 2003 differs from the App id 1003 that the existing settings file of acme gives review-app, whose Keychain entry and environment variable hold that App's key. Leave out review_app_id to keep the existing App, or edit review-app in the proposal and pass it back to check it.",
+		],
+	])(
+		"refuses App ids %j that differ from the merged file's",
+		async (ids, message) => {
+			merged(accepted);
+
+			const result = await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				...ids,
+			});
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(message);
+		},
+	);
+
+	it("refuses to keep an identity that a new App of the same name would replace", async () => {
+		const lopsided = {
+			...accepted,
+			identities: { "review-app": accepted.identities["review-app"] },
+			roles: { watson: { ...accepted.roles.watson, identity: "review-app" } },
+		};
+		merged(lopsided);
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			project: 4,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"the existing settings file of acme gives review-app to only one of the build and review roles, so a new proposal cannot keep it beside a new App of that name. Edit the proposal and pass it back to check it.",
+		);
+	});
+
+	it("proposes new entries when the merged file has only token identities", async () => {
+		const tokens = withIdentities(
+			{
+				"build-token": { mode: "token", env: "BUILD_TOKEN" },
+				"review-token": { mode: "token", env: "REVIEW_TOKEN" },
+			},
+			"build-token",
+			"review-token",
+		);
+		merged(tokens);
+
+		const answer = (
+			await call("propose_settings", { owner: "acme", project: 4 })
+		).json();
+
+		expect(answer.proposal.identities["build-app"].privateKey.keychain).toEqual(
+			{ service: "workbench-board", account: "acme/build-app" },
+		);
+		expect(
+			answer.notes.filter((note: string) => note.includes("were kept")),
+		).toEqual([]);
+	});
+});
+
+interface Listed {
+	number: number;
+	title: string;
+	closed?: boolean;
+}
+
+function listRoute(
+	pages: Listed[][],
+	typename: "Organization" | "User" = "Organization",
+	login = "acme",
+): Route {
+	return (entry) => {
+		const index =
+			entry.variables?.after === null ? 0 : Number(entry.variables?.after);
+		const page = pages[index] ?? [];
+		const more = index + 1 < pages.length;
+		return {
+			status: 200,
+			body: {
+				data: {
+					repositoryOwner: {
+						__typename: typename,
+						login,
+						projectsV2: {
+							pageInfo: {
+								hasNextPage: more,
+								endCursor: more ? String(index + 1) : null,
+							},
+							nodes: page.map((board) => ({
+								number: board.number,
+								title: board.title,
+								closed: board.closed === true,
+							})),
+						},
+					},
+				},
+			},
+		};
+	};
+}
+
+describe("list_boards", () => {
+	it("lists an organization's open boards with number and title, and leaves the closed ones out", async () => {
+		const { calls } = fake({
+			graphql: {
+				ListBoards: listRoute([
+					[
+						{ number: 1, title: "Cross Bible" },
+						{ number: 2, title: "Old plan", closed: true },
+					],
+					[
+						{ number: 7, title: "Text Pipeline" },
+						{ number: 9, title: "Archive", closed: true },
+						{ number: 10, title: "Delivery" },
+					],
+				]),
+			},
+		});
+
+		const result = await call("list_boards", { owner: "acme" });
+
+		expect(result.isError).toBe(false);
+		expect(result.json()).toEqual({
+			owner: "acme",
+			owner_type: "organization",
+			boards: [
+				{ number: 1, title: "Cross Bible" },
+				{ number: 7, title: "Text Pipeline" },
+				{ number: 10, title: "Delivery" },
+			],
+			all_boards_read: true,
+			message:
+				"acme has 3 open boards that the setup login can read. 2 closed boards are not offered.",
+			next: "Show the person these boards and ask which ones the team works, one or more. Pass the numbers they pick to propose_settings in projects.",
+		});
+		expect(
+			calls.map(({ operation, variables, auth }) => ({
+				operation,
+				variables,
+				auth,
+			})),
+		).toEqual([
+			{
+				operation: "ListBoards",
+				variables: { owner: "acme", after: null },
+				auth: adminToken,
+			},
+			{
+				operation: "ListBoards",
+				variables: { owner: "acme", after: "1" },
+				auth: adminToken,
+			},
+		]);
+		expect(calls[0]?.query).toContain(
+			"projectsV2(first: 100, after: $after, orderBy: { field: NUMBER, direction: ASC })",
+		);
+	});
+
+	it("lists a user account's open boards", async () => {
+		fake({
+			graphql: {
+				ListBoards: listRoute(
+					[[{ number: 3, title: "Side project" }]],
+					"User",
+					"solo",
+				),
+			},
+		});
+
+		const result = (await call("list_boards", { owner: "solo" })).json();
+
+		expect(result.owner_type).toBe("user");
+		expect(result.boards).toEqual([{ number: 3, title: "Side project" }]);
+		expect(result.message).toBe(
+			"solo has 1 open board that the setup login can read.",
+		);
+	});
+
+	it("says when the owner has no open board, naming the closed ones", async () => {
+		fake({
+			graphql: {
+				ListBoards: listRoute([[{ number: 2, title: "Old", closed: true }]]),
+			},
+		});
+
+		const result = await call("list_boards", { owner: "acme" });
+
+		expect(result.isError).toBe(false);
+		expect(result.json()).toMatchObject({
+			boards: [],
+			message:
+				"acme has no open board that the setup login can read. 1 closed board is not offered.",
+			next: "Tell the person that no open board was found. A person creates a board on GitHub, then lists the boards again.",
+		});
+	});
+
+	it("says when the owner has no board at all", async () => {
+		fake({ graphql: { ListBoards: listRoute([[]]) } });
+
+		const result = (await call("list_boards", { owner: "acme" })).json();
+
+		expect(result.boards).toEqual([]);
+		expect(result.message).toBe(
+			"acme has no open board that the setup login can read.",
+		);
+	});
+
+	it.each([
+		[
+			"no owner in the answer",
+			{ status: 200, body: { data: { repositoryOwner: null } } },
+		],
+		[
+			"a NOT_FOUND error",
+			{
+				status: 200,
+				body: {
+					data: null,
+					errors: [{ type: "NOT_FOUND", message: "Could not resolve" }],
+				},
+			},
+		],
+	])(
+		"says the boards cannot be read when GitHub finds no owner, with %s",
+		async (_label, reply) => {
+			fake({ graphql: { ListBoards: reply } });
+
+			const result = await call("list_boards", { owner: "ghost" });
+
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				"the boards of ghost cannot be read: GitHub finds no owner ghost that the setup login can read",
+			);
+		},
+	);
+
+	it("says the boards cannot be read when GitHub refuses the read, with GitHub's reason", async () => {
+		fake({
+			graphql: {
+				ListBoards: {
+					status: 200,
+					body: {
+						data: null,
+						errors: [
+							{
+								type: "INSUFFICIENT_SCOPES",
+								message: "Your token has not been granted the required scopes",
+							},
+						],
+					},
+				},
+			},
+		});
+
+		const result = await call("list_boards", { owner: "acme" });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"the boards of acme cannot be read: GraphQL request failed: Your token has not been granted the required scopes",
+		);
+		expectNoSecret(result.text);
+	});
+
+	it("reads at most 10 pages and says when the owner has more boards", async () => {
+		const { calls } = fake({
+			graphql: {
+				ListBoards: listRoute(
+					Array.from({ length: 12 }, (_, index) => [
+						{ number: index + 1, title: `Board ${index + 1}` },
+					]),
+				),
+			},
+		});
+
+		const result = (await call("list_boards", { owner: "acme" })).json();
+
+		expect(calls).toHaveLength(10);
+		expect(result.boards).toHaveLength(10);
+		expect(result.all_boards_read).toBe(false);
+		expect(result.message).toBe(
+			"acme has 10 open boards that the setup login can read. The owner has more boards than were read.",
+		);
+	});
+
+	it("keeps the credential problem out of the answer when the gh login has no token", async () => {
+		const { calls } = fake({ graphql: { ListBoards: listRoute([[]]) } });
+
+		const result = await call("list_boards", {
+			owner: "acme",
+			login: "nobody-here",
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"the credentials of the setup login are not available",
+		);
+		expect(result.text).not.toContain("nobody-here");
+		expect(calls).toEqual([]);
+	});
+
+	it("says no open board was found among the boards read when the page limit stops the read", async () => {
+		fake({
+			graphql: {
+				ListBoards: listRoute(
+					Array.from({ length: 12 }, (_, index) => [
+						{ number: index + 1, title: `Old ${index + 1}`, closed: true },
+					]),
+				),
+			},
+		});
+
+		const result = await call("list_boards", { owner: "acme" });
+
+		expect(result.isError).toBe(false);
+		expect(result.json()).toMatchObject({
+			boards: [],
+			all_boards_read: false,
+			message:
+				"No open board of acme was found among the boards read. 10 closed boards are not offered. The owner has more boards than were read.",
+			next: "Tell the person that the owner has more boards than were read, and that none of the boards read is open.",
+		});
+		expect(result.text).not.toContain("creates a board");
+	});
+
+	it("stops at a page with no cursor, and skips a null board", async () => {
+		const { calls } = fake({
+			graphql: {
+				ListBoards: {
+					status: 200,
+					body: {
+						data: {
+							repositoryOwner: {
+								__typename: "Organization",
+								login: "acme",
+								projectsV2: {
+									pageInfo: { hasNextPage: true, endCursor: null },
+									nodes: [null, { number: 4, title: "Main", closed: false }],
+								},
+							},
+						},
+					},
+				},
+			},
+		});
+
+		const result = (await call("list_boards", { owner: "acme" })).json();
+
+		expect(calls).toHaveLength(1);
+		expect(result.boards).toEqual([{ number: 4, title: "Main" }]);
+		expect(result.all_boards_read).toBe(false);
+		expect(result.message).toBe(
+			"acme has 1 open board that the setup login can read. The owner has more boards than were read.",
+		);
+	});
+
+	it("acts as the gh login it is given", async () => {
+		const { calls } = fake({ graphql: { ListBoards: listRoute([[]]) } });
+
+		await call("list_boards", { owner: "acme", login: "admin-two" });
+
+		expect(calls.map((entry) => entry.auth)).toEqual([otherAdminToken]);
+	});
+});
+
+function boardsRoute(
+	boards: Record<number, Page[]>,
+	options: {
+		columns?: Record<number, string[]>;
+		typename?: "Organization" | "User";
+		login?: string;
+	} = {},
+): Route {
+	return (entry) => {
+		const number = Number(entry.variables?.number);
+		return surveyRoute(
+			options.typename ?? "Organization",
+			options.columns?.[number] ?? orgColumns,
+			boards[number] ?? [{ repos: [] }],
+			options.login,
+		)(entry);
+	};
+}
+
+const crossBoards = {
+	3: [{ repos: ["acme/docs", "acme/site"] }],
+	1: [{ repos: ["acme/web", "acme/importer", "acme/data", "other/lib"] }],
+	7: [{ repos: ["acme/pipeline"] }],
+	8: [{ repos: ["acme/web", "acme/importer"] }],
+	10: [{ repos: ["acme/web", "acme/importer", "acme/data"] }],
+	12: [{ repos: [] }],
+};
+
+function crossOwner() {
+	return fake({ graphql: { SurveyBoard: boardsRoute(crossBoards) } });
+}
+
+const appIds = { build_app_id: 1002, review_app_id: 1003 };
+
+describe("propose_settings for several boards", () => {
+	it("covers each chosen board, and the loader accepts the file", async () => {
+		const { calls } = crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1, 7],
+			...appIds,
+		});
+
+		expect(result.isError).toBe(false);
+		const proposal = result.json();
+		expect(
+			calls
+				.filter((entry) => entry.operation === "SurveyBoard")
+				.map((entry) => entry.variables?.number),
+		).toEqual([1, 7]);
+		expect(proposal.shared_repos).toEqual([]);
+		expect(proposal.inputs_needed).toEqual([]);
+		expect(
+			proposal.proposal.boards.map(
+				(board: { project: number; repos: string[] }) => ({
+					project: board.project,
+					repos: board.repos,
+				}),
+			),
+		).toEqual([
+			{ project: 1, repos: ["acme/data", "acme/importer", "acme/web"] },
+			{ project: 7, repos: ["acme/pipeline"] },
+		]);
+		expect(proposal.boards).toHaveLength(2);
+		expect(proposal.boards[0]).toMatchObject({
+			project: 1,
+			status_field: "single_select",
+			unmapped_columns: ["Someday"],
+			repos_on_board: ["acme/data", "acme/importer", "acme/web"],
+			other_owner_repos: ["other/lib"],
+			repos: ["acme/data", "acme/importer", "acme/web"],
+		});
+		expect(proposal.boards[0].notes).toContain(
+			"Items from other/lib are on the board. A settings file governs only its own owner, so they are left out.",
+		);
+		expect(proposal.boards[1].notes).not.toContain(
+			"Items from other/lib are on the board. A settings file governs only its own owner, so they are left out.",
+		);
+		expect(proposal.notes).toEqual([
+			"Two Apps are proposed, because GitHub refuses a review by the pull request's author.",
+		]);
+		expect(proposal.fields).toEqual({
+			"acme#1": { priority: "Priority" },
+			"acme#7": { priority: "Priority" },
+		});
+		expect(parse(proposal.file)).toEqual(proposal.proposal);
+		expect(
+			parseSettings(proposal.file).boards.map((board) => board.project),
+		).toEqual([1, 7]);
+	});
+
+	it("takes one board in projects", async () => {
+		crossOwner();
+
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [7],
+				...appIds,
+			})
+		).json();
+
+		expect(
+			proposal.boards.map((board: { project: number }) => board.project),
+		).toEqual([7]);
+		expect(parseSettings(proposal.file).boards[0]?.repos).toEqual([
+			"acme/pipeline",
+		]);
+	});
+
+	it("names each shared repository and the boards that hold it, and offers no proposal or file", async () => {
+		crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1, 10],
+			...appIds,
+		});
+
+		expect(result.isError).toBe(false);
+		const answer = result.json();
+		expect(answer.shared_repos).toEqual([
+			{ repo: "acme/data", boards: [1, 10], served_by: null },
+			{ repo: "acme/importer", boards: [1, 10], served_by: null },
+			{ repo: "acme/web", boards: [1, 10], served_by: null },
+		]);
+		expect(answer.inputs_needed).toEqual([
+			"repo_boards.acme/data",
+			"repo_boards.acme/importer",
+			"repo_boards.acme/web",
+		]);
+		expect(answer.proposal).toBeNull();
+		expect(answer.file).toBeNull();
+		expect(answer.next).toBe(
+			"Show the person each repository in shared_repos and the boards that hold it. One board serves each repository, so ask the person which board serves each one. Then call propose_settings again with the same projects and their answers in repo_boards.",
+		);
+		expect(
+			answer.boards.map((board: { project: number }) => board.project),
+		).toEqual([1, 10]);
+	});
+
+	it("still offers no file while one shared repository is not placed", async () => {
+		crossOwner();
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 10],
+				repo_boards: { "acme/web": 10, "acme/data": 1 },
+				...appIds,
+			})
+		).json();
+
+		expect(answer.shared_repos).toEqual([
+			{ repo: "acme/data", boards: [1, 10], served_by: 1 },
+			{ repo: "acme/importer", boards: [1, 10], served_by: null },
+			{ repo: "acme/web", boards: [1, 10], served_by: 10 },
+		]);
+		expect(answer.inputs_needed).toEqual(["repo_boards.acme/importer"]);
+		expect(answer.proposal).toBeNull();
+		expect(answer.file).toBeNull();
+	});
+
+	it("offers a file the loader accepts once each shared repository is placed, in any case", async () => {
+		crossOwner();
+
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 10],
+				repo_boards: { "ACME/Web": 1, "acme/importer": 10, "acme/data": 1 },
+				...appIds,
+			})
+		).json();
+
+		expect(proposal.shared_repos).toEqual([
+			{ repo: "acme/data", boards: [1, 10], served_by: 1 },
+			{ repo: "acme/importer", boards: [1, 10], served_by: 10 },
+			{ repo: "acme/web", boards: [1, 10], served_by: 1 },
+		]);
+		expect(proposal.inputs_needed).toEqual([]);
+		expect(
+			proposal.boards.map((board: { repos: string[] }) => board.repos),
+		).toEqual([["acme/data", "acme/web"], ["acme/importer"]]);
+		expect(
+			parseSettings(proposal.file).boards.map((board) => board.repos),
+		).toEqual([["acme/data", "acme/web"], ["acme/importer"]]);
+	});
+
+	it("refuses a board that serves no repository once the shared ones are placed elsewhere", async () => {
+		crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1, 8],
+			repo_boards: { "acme/web": 1, "acme/importer": 1 },
+			...appIds,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"the board acme#8 serves no repository of acme, because repo_boards places each repository it holds on another board. Place a repository on it in repo_boards, or leave it out of projects.",
+		);
+	});
+
+	it("refuses a chosen board with no repository, and places one there through repo_boards", async () => {
+		crossOwner();
+
+		const refused = await call("propose_settings", {
+			owner: "acme",
+			projects: [7, 12],
+			...appIds,
+		});
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [7, 12],
+				repo_boards: { "acme/new": 12 },
+				...appIds,
+			})
+		).json();
+
+		expect(refused.isError).toBe(true);
+		expect(refused.text).toBe(
+			"the board acme#12 serves no repository of acme. Place a repository on it in repo_boards, or leave it out of projects.",
+		);
+		expect(
+			parseSettings(proposal.file).boards.map((board) => board.repos),
+		).toEqual([["acme/pipeline"], ["acme/new"]]);
+	});
+
+	it("points at repo_boards when a chosen board has more items than were read", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: boardsRoute({
+					1: [{ repos: ["acme/web"] }],
+					7: Array.from({ length: 60 }, (_, index) => ({
+						repos: ["acme/pipeline"],
+						next: String(index + 1),
+					})),
+				}),
+			},
+		});
+
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 7],
+				...appIds,
+			})
+		).json();
+
+		expect(proposal.boards[1].all_items_read).toBe(false);
+		expect(proposal.boards[1].notes).toContain(
+			"The board has more items than were read, so the repository list may be incomplete, and a repository it holds may be shared with another chosen board without being listed in shared_repos. Pass any missing repository in repo_boards.",
+		);
+		expect(proposal.boards[0].notes).not.toContain(
+			"The board has more items than were read, so the repository list may be incomplete, and a repository it holds may be shared with another chosen board without being listed in shared_repos. Pass any missing repository in repo_boards.",
+		);
+	});
+
+	it("moves a repository that only one chosen board holds onto another chosen board", async () => {
+		crossOwner();
+
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [3, 7],
+				repo_boards: { "acme/docs": 7 },
+				...appIds,
+			})
+		).json();
+
+		expect(proposal.shared_repos).toEqual([]);
+		expect(
+			proposal.boards.map((board: { repos: string[] }) => board.repos),
+		).toEqual([["acme/site"], ["acme/docs", "acme/pipeline"]]);
+		expect(
+			parseSettings(proposal.file).boards.map((board) => board.repos),
+		).toEqual([["acme/site"], ["acme/docs", "acme/pipeline"]]);
+	});
+
+	it("refuses a move that leaves a board with no repository", async () => {
+		crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [3, 7],
+			repo_boards: { "acme/pipeline": 3 },
+			...appIds,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"the board acme#7 serves no repository of acme, because repo_boards places each repository it holds on another board. Place a repository on it in repo_boards, or leave it out of projects.",
+		);
+	});
+
+	it("maps each chosen board's states from its own Status columns", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: boardsRoute(
+					{ 1: [{ repos: ["acme/web"] }], 7: [{ repos: ["acme/pipeline"] }] },
+					{
+						columns: {
+							1: orgColumns,
+							7: ["Todo", "Doing", "Code review", "Parked", "Shipped"],
+						},
+					},
+				),
+			},
+		});
+
+		const proposal = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 7],
+				...appIds,
+			})
+		).json();
+
+		expect(proposal.proposal.boards[0].statuses).toEqual({
+			triage: "Inbox",
+			backlog: "Backlog",
+			ready: "Ready",
+			development: "In Progress",
+			review: "In review",
+			approved: "Approved",
+			escalated: "Blocked",
+			done: "Done",
+		});
+		expect(proposal.proposal.boards[1].statuses).toEqual({
+			triage: "Triage",
+			backlog: "Backlog",
+			ready: "Todo",
+			development: "Doing",
+			review: "Code review",
+			approved: "Approved",
+			escalated: "Escalated",
+			done: "Shipped",
+		});
+		expect(proposal.boards[0].unmapped_columns).toEqual(["Someday"]);
+		expect(proposal.boards[1].unmapped_columns).toEqual(["Parked"]);
+		expect(proposal.boards[1].states).toContainEqual({
+			state: "development",
+			column: "Doing",
+			on_board: true,
+		});
+		expect(proposal.boards[1].states).toContainEqual({
+			state: "triage",
+			column: "Triage",
+			on_board: false,
+		});
+		expect(parseSettings(proposal.file).boards[1]?.statuses.ready).toBe("Todo");
+	});
+
+	it("treats one repository in two letter cases as one shared repository, placed by a lowercase key", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: boardsRoute({
+					1: [{ repos: ["acme/Web", "acme/api"] }],
+					10: [{ repos: ["acme/web", "acme/data"] }],
+				}),
+			},
+		});
+
+		const shared = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 10],
+				...appIds,
+			})
+		).json();
+		const placed = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 10],
+				repo_boards: { "acme/web": 10 },
+				...appIds,
+			})
+		).json();
+
+		expect(shared.shared_repos).toEqual([
+			{ repo: "acme/Web", boards: [1, 10], served_by: null },
+		]);
+		expect(shared.inputs_needed).toEqual(["repo_boards.acme/Web"]);
+		expect(placed.shared_repos).toEqual([
+			{ repo: "acme/Web", boards: [1, 10], served_by: 10 },
+		]);
+		expect(
+			parseSettings(placed.file).boards.map((board) => board.repos),
+		).toEqual([["acme/api"], ["acme/Web", "acme/data"]]);
+	});
+
+	it("carries each board's notes while a shared repository has no board, and warns about unread items", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: boardsRoute({
+					1: [{ repos: ["acme/web", "other/lib"] }],
+					10: Array.from({ length: 60 }, (_, index) => ({
+						repos: ["acme/web"],
+						next: String(index + 1),
+					})),
+				}),
+			},
+		});
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [1, 10],
+				...appIds,
+			})
+		).json();
+
+		expect(answer.proposal).toBeNull();
+		expect(answer.boards[0].notes).toContain(
+			"Items from other/lib are on the board. A settings file governs only its own owner, so they are left out.",
+		);
+		expect(answer.boards[1].all_items_read).toBe(false);
+		expect(answer.boards[1].notes).toContain(
+			"The board has more items than were read, so the repository list may be incomplete, and a repository it holds may be shared with another chosen board without being listed in shared_repos. Pass any missing repository in repo_boards.",
+		);
+		expect(answer.boards[0].notes).not.toContain(
+			"The board has more items than were read, so the repository list may be incomplete, and a repository it holds may be shared with another chosen board without being listed in shared_repos. Pass any missing repository in repo_boards.",
+		);
+	});
+
+	it("refuses another owner's repository in repo_boards with the loader's message", async () => {
+		crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [3, 7],
+			repo_boards: { "other/lib": 7 },
+			...appIds,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"acme/.github/.workbench-board.yml is not valid settings:\n- boards[1].repos[1]: the repository must belong to acme, whose .github repository holds this file",
+		);
+	});
+
+	it("proposes token identities for several boards of a user account", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: boardsRoute(
+					{ 2: [{ repos: ["solo/app"] }], 5: [{ repos: ["solo/site"] }] },
+					{ typename: "User", login: "solo" },
+				),
+			},
+		});
+
+		const proposal = (
+			await call("propose_settings", { owner: "solo", projects: [2, 5] })
+		).json();
+
+		expect(proposal.owner_type).toBe("user");
+		expect(Object.keys(proposal.proposal.identities)).toEqual([
+			"build-token",
+			"review-token",
+		]);
+		expect(proposal.notes).toContain(
+			"An App cannot reach a user-owned board, so the proposal uses token identities.",
+		);
+		expect(
+			parseSettings(proposal.file).boards.map((board) => [
+				board.ownerType,
+				board.repos,
+			]),
+		).toEqual([
+			["user", ["solo/app"]],
+			["user", ["solo/site"]],
+		]);
+	});
+
+	it("refuses more than 100 repositories in repo_boards before reading anything", async () => {
+		const { calls } = crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1],
+			repo_boards: Object.fromEntries(
+				Array.from({ length: 101 }, (_, index) => [`acme/repo-${index}`, 1]),
+			),
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toContain("repo_boards takes at most 100 repositories");
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses one repository placed on two boards under two spellings", async () => {
+		crossOwner();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1, 10],
+			repo_boards: { "acme/web": 1, "ACME/WEB": 10 },
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"repo_boards places acme/web and ACME/WEB on different boards, and they are one repository",
+		);
+	});
+
+	it.each([
+		[
+			{ project: 1, projects: [1, 7] },
+			"pass project for one board or projects for several, not both",
+		],
+		[
+			{ project: 1, repo_boards: { "acme/web": 1 } },
+			"repo_boards applies only with projects",
+		],
+		[
+			{ projects: [1, 7], repos: ["acme/web"] },
+			"with projects, place each added repository on a board in repo_boards",
+		],
+		[{ projects: [1, 7, 1] }, "projects names the board 1 more than once"],
+		[
+			{ projects: [1, 10], repo_boards: { "acme/web": 8 } },
+			"repo_boards places acme/web on the board 8, which is not in projects",
+		],
+	])("refuses %o before reading anything", async (inputs, message) => {
+		const { calls } = crossOwner();
+
+		const result = await call("propose_settings", { owner: "acme", ...inputs });
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(message);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses projects beside an edited proposal", async () => {
+		const { calls } = fake();
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			projects: [1],
+			proposal: accepted,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			"pass either a proposal to check, or the board inputs to build one, not both",
+		);
+		expect(calls).toEqual([]);
+	});
+});
 
 const base = "/repos/acme/.github";
 
@@ -1459,6 +2764,7 @@ describe("open_settings_pr", () => {
 
 describe("settings tools in CI", () => {
 	for (const [tool, args] of [
+		["list_boards", { owner: "acme" }],
 		["propose_settings", { owner: "acme", project: 4 }],
 		["open_settings_pr", { owner: "acme", proposal: accepted }],
 	] as const) {
@@ -1475,7 +2781,7 @@ describe("settings tools in CI", () => {
 
 				expect(result.isError).toBe(true);
 				expect(result.text).toBe(
-					"propose_settings and open_settings_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
+					"list_boards, propose_settings and open_settings_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
 				);
 				expect(calls).toEqual([]);
 				expect(commands).toEqual([]);

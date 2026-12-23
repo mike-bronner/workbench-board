@@ -4,6 +4,117 @@ workbench-board is a Model Context Protocol (MCP) server that lets dev-team agen
 
 This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, proposes a settings file for a new board and opens a pull request that adds it, and creates a team's build and review GitHub Apps.
 
+## Onboard a new owner
+
+Paste the prompt below into an agent session that can run shell commands, such as Claude Code, on a Mac. Fill in only two values:
+
+- `<owner>`: the organization or user account whose boards the team works.
+- `<tag>`: the version to run, a release tag or a full commit SHA.
+
+```text
+Onboard the GitHub owner <owner> to workbench-board, version <tag>.
+
+First read the README of mike-bronner/workbench-board at that version:
+gh api -H "Accept: application/vnd.github.raw" "repos/mike-bronner/workbench-board/contents/README.md?ref=<tag>"
+
+Work through its "Onboarding steps" in order, as the person's agent. Read the
+sections each step names before you do it. Wherever the README shows <owner>
+or <tag>, use the values above.
+
+Rules:
+- Before each step, run its "Done when" check. Skip a step that is done.
+  Never create a second App or a second pull request.
+- The person picks the boards, picks the board for each shared repository,
+  accepts or changes the proposal, and merges every pull request. Ask, then
+  wait for the answer. Never make one of these choices for them.
+- Never show a secret, and never ask the person to paste one into this chat.
+- Before a step that needs the person, say exactly what to click or type.
+- When a step fails, show its message, fix the cause, and run the step again.
+```
+
+### Who does what
+
+- **The person:** keeps or replaces an existing settings file, picks the boards, places each shared repository, accepts the proposal, clicks **Create GitHub App** and **Install** for each App, and merges two pull requests. When a step asks for it, they also restart the agent client, refresh their gh login, decide whether to create the `.github` repository, change the version of an existing server entry, and, on a user-owned board, name and sign in a second gh login and set the `BUILD_TOKEN` secret.
+- **The agent:** does every other step: it checks the requirements, adds the server, calls the tools, creates the `.github` repository when the person says yes, runs `init`, opens both pull requests, repairs the boards, and runs the chores once.
+
+### A user-owned board
+
+GitHub Apps cannot reach a user-owned board, so the settings use two token identities instead.
+
+- Skip step 5. `propose_settings` proposes `build-token` and `review-token`.
+- GitHub refuses a review by the pull request's author, so `review-token` needs a gh login other than `build-token`'s. The person names a second gh login, which needs write access to the served repositories and to each board. They sign it in with `gh auth login`, then switch back to their own login with `gh auth switch --user <their login>`, because later steps act as gh's active login. In step 6, set `login` on each token identity, with the second login on `review-token`.
+- In CI, the chores act as `BUILD_TOKEN`. The person creates a classic personal access token with the `repo` and `project` scopes. Then they run `gh secret set BUILD_TOKEN --repo <owner>/.github` in their own terminal, and paste the token where gh asks for it.
+- The workflow in step 9 sets `BUILD_TOKEN` instead of `BUILD_APP_KEY`.
+
+### Onboarding steps
+
+- In a Keychain account built from `<owner>`, such as `<owner>/build-app`, write `<owner>` in lowercase. Use an account that a settings file names exactly as the file writes it.
+- A continued session, such as one resumed with `claude --continue`, keeps the person's picks. A fresh session asks again for the boards and the board of each shared repository, until the settings pull request is open.
+
+1. **Check the requirements.** Agent.
+   - Run `gh api users/<owner> --jq .type`. `Organization` means an organization, and `User` means a user-owned board.
+   - Run `node --version` (22 or later), `git --version` and `gh --version`. An organization also needs macOS, for the Keychain.
+   - Run `gh auth status`. The token scopes must include `project` and `workflow`. When one is missing, the person runs `gh auth refresh -s project,workflow`.
+   - On an organization, `gh api user/memberships/orgs/<owner> --jq .role` must print `admin`, because only an owner can create its Apps and Actions secrets.
+   - Run `gh repo view <owner>/.github`. When it is missing, ask the person whether to create it, and whether it is public. A public repository lets CI in other repositories read the settings, and its Actions logs are public too: they name the served repositories and issues. When they say yes, run `gh repo create <owner>/.github --public --add-readme`, or with `--private`.
+   - Done when: every check passes.
+2. **Add the server.** Agent, then the person restarts the client. Read "Run the server locally".
+   - Run `npx -y github:mike-bronner/workbench-board#<tag> init`. It prints the init usage and exits with 1, and it fills the npx cache, so the client's first start is fast.
+   - Run `claude mcp get workbench-board | grep -E '^  (Scope|Args):'`. The filter keeps environment values out of the output.
+   - When no entry exists, run `claude mcp add workbench-board -- npx -y github:mike-bronner/workbench-board#<tag>`.
+   - Never rewrite or remove an existing entry. When its `Args` end in another ref, the person changes it or declines. To change it, they quit the client, replace that ref with `<tag>` in the entry's `args`, in `.mcp.json` for project scope or `~/.claude.json` for user and local scope, and start the client again. Claude Code rewrites `~/.claude.json` while it runs. When they decline, stop.
+   - A client may offer a new server's tools only after it restarts, and a running server keeps its old version. After any change to the entry, or when `mcp__workbench-board__list_boards` is not among your tools, ask the person to restart the client in the same folder and resume this conversation, with `claude --continue` in Claude Code.
+   - Another server, such as one a Claude Code plugin starts, can offer the same tools under another prefix, such as `mcp__plugin_<plugin>_workbench-board__`, at its own version. Call only the tools that start with `mcp__workbench-board__`. When such a server exists, tell the person that it keeps its own version, and that changing it is their choice.
+   - Done when: the entry's `Args` end in `#<tag>`, the client restarted after the last change to the entry, and `mcp__workbench-board__list_boards` is among your tools.
+3. **Pick the boards.** The person picks. Read "Settings proposal".
+   - First run `gh api repos/<owner>/.github/contents/.workbench-board.yml -H "Accept: application/vnd.github.raw"`. A 404 means no settings file exists. When one exists, show it, and the person keeps or replaces it. To keep it, skip to step 8. To replace it, note the App identities that its build and review roles use, with each one's `appId`, Keychain `service` and `account`, and `env`. `propose_settings` keeps them.
+   - Call `list_boards` with `owner`. Show each board's `number` and `title`, and the `message`.
+   - The person picks one or more boards.
+   - Done when: the person has named the boards.
+4. **Place the shared repositories.** The person decides.
+   - Call `propose_settings` with `owner` and `projects`.
+   - When `inputs_needed` lists `repo_boards.<repo>`, show each repository in `shared_repos` and the `boards` that hold it. The person picks the board that serves it. Call `propose_settings` again with the same `projects` and their picks in `repo_boards`.
+   - When the tool refuses because the existing settings file cannot be read or is not valid, show the refusal. The person repairs the file on GitHub, or you pass an edited proposal back, as step 6 says.
+   - When the tool refuses because a picked board serves no repository, show the refusal. The person names a repository for that board, which goes in `repo_boards`, or leaves the board out of `projects`.
+   - Show the person every board's `notes`, its `states` and `unmapped_columns`, and the repositories each board serves.
+   - Show every sentence of `existing_file_changes`. To keep a board it names, the person picks that board too, and you call `propose_settings` again with it in `projects`.
+   - Done when: `inputs_needed` lists no `repo_boards` entry.
+5. **Create the Apps.** An organization only. The agent runs `init`, and the person clicks. Read "Create the Apps".
+   - An App that the existing settings file gives the build or review role is kept. Run no `init` for it. Check its Keychain entry with the `service` and `account` that the file names, and ask the person whether it is installed on `<owner>`. When the entry is not on this Mac, the App cannot be kept from here: stop, and tell the person to run these steps on the Mac that holds it. The rest of this step covers only the Apps that are not kept.
+   - `init` stores each new App's key in a Keychain entry that belongs to `<owner>` alone: the service `workbench-board`, and the account `<owner>/build-app` or `<owner>/review-app`, with `<owner>` in lowercase. The entries of other owners, and the older shared entries `build-app` and `review-app`, do not stop `init`, and it leaves them as they are.
+   - Run `security find-generic-password -s workbench-board -a <owner>/build-app`, and the same with `<owner>/review-app`. Exit code 0 means the entry exists. Without `-w`, it prints no key.
+   - When an entry exists, an earlier run of these steps created that App for `<owner>`. Skip its `init`, and ask the person for its App ID, from the App's page in the organization's settings under GitHub Apps. Never delete the entry.
+   - Before each `init` starts, tell the person what to click: **Create GitHub App** on the first page that opens, then **Install** on the second, with every repository the boards serve. They have 15 minutes for each page.
+   - Run `npx -y github:mike-bronner/workbench-board#<tag> init build --org <owner> --secret-repos .github`, then `npx -y github:mike-bronner/workbench-board#<tag> init review --org <owner>`.
+   - `init` can run up to 30 minutes, and it must not be cut off. When your shell tool cannot wait that long, start `init` in the background with `nohup sh -c '<init command>; echo "init exited with $?"' > <log file> 2>&1 &`. `init` has ended when the log's last line is `init exited with <code>`, and `0` means it succeeded. `init` never prints the key.
+   - When `init` fails, show its message. It says when an App must be deleted before `init` runs again, and the person deletes it.
+   - When `init` ends without `Installed <slug> on <owner>`, the person installs the App at the address it printed. For an App whose `init` was skipped, ask the person whether it is installed on `<owner>`.
+   - Done when: the Keychain entry of each App exists, as the existing file names it for a kept App and as `init` names it for a new one, you have both App ids, and both Apps are installed on `<owner>`.
+6. **Accept the settings.** The person accepts.
+   - Call `propose_settings` again with `owner`, `projects` and `repo_boards`. On an organization, also pass `build_app_id` and `review_app_id` for each new App. Leave out the id of a kept App: a different id is refused.
+   - Show the person the answer's top-level `notes`, every sentence of `existing_file_changes`, and the `file`. On a user-owned board, set `login` on each token identity, as "A user-owned board" says. When they want a change, edit the `proposal` and pass it back alone, with `owner`, to check it. Show that answer's `existing_file_changes` and `existing_file_problem` too.
+   - Done when: the person says they accept the file and `inputs_needed` is empty.
+7. **Open the settings pull request.** The agent opens it, and the person merges it.
+   - When you hold no accepted proposal, such as in a fresh session, run `gh pr list --repo <owner>/.github --state open --json number,url,headRefName`. When a head branch starts with `workbench-board/settings-`, show that pull request, and the person merges it or closes it. Then, or when none is listed, go back to step 3.
+   - Call `open_settings_pr` with `owner` and the accepted `proposal`. It returns the open pull request for that proposal instead of a second one. Give the person its url, and wait until they say it is merged. A file they edited on the branch before merging counts as accepted. When they closed it unmerged, go back to step 6.
+   - Done when: you hold the accepted `file`, and either the default branch holds exactly that file, as `gh api repos/<owner>/.github/contents/.workbench-board.yml -H "Accept: application/vnd.github.raw"` prints it, or `gh pr list --repo <owner>/.github --state merged --head <branch> --json number` lists a pull request. `<branch>` is `workbench-board/settings-` and the first 12 hex digits of the SHA-256 of that `file`, as `open_settings_pr` returns it in `branch`. Without the accepted `file`, as after a restart, the step is not done.
+8. **Check and repair the boards.** Agent. Read "Setup".
+   - Call `check_setup` with `owner`. When a board has `needs_setup`, call `setup_board` with `owner`, then `check_setup` again.
+   - Show the person each conflict, because `setup_board` refuses until they fix it on GitHub.
+   - When a board has an `error`, its read did not succeed. Show the error, fix the cause, and call `check_setup` again.
+   - When a role has `app_installed: false`, the person installs that App on `<owner>`. The server keeps that answer until it restarts, so ask the person to restart the client before you call `check_setup` again.
+   - Show each `workflows` warning. The person fixes it in the project's Workflows on GitHub.
+   - Done when: no board has an `error`, `needs_setup` or a conflict, and every role resolves and can read its board.
+9. **Add the chores workflow and run it once.** The agent opens the pull request, the person merges it, and the agent runs it. Read "Run the chores as a GitHub Action".
+   - Read the merged settings file. The identity of the triage role, `lestrade`, names the secret: `privateKey.env` for an App, with its Keychain entry in `privateKey.keychain`, or `env` for a token identity. For a new App these are `BUILD_APP_KEY` and `workbench-board` with `<owner>/build-app`. Use the names the file gives in the commands below.
+   - Run `gh secret list --repo <owner>/.github`. It must list that secret. When an App's secret is missing, run `security find-generic-password -s <service> -a <account> -w | gh secret set <secret> --repo <owner>/.github`. That pipe never shows the key. When `BUILD_TOKEN` is missing, the person sets it, as "A user-owned board" says.
+   - Run `gh api repos/<owner>/.github/contents/.github/workflows/board-chores.yml`. When the file exists, skip to the run. A 404 means it is missing. When `gh pr list --repo <owner>/.github --state open --head workbench-board/chores` lists a pull request, open no other one.
+   - Otherwise clone `<owner>/.github` into a temporary folder. On the branch `workbench-board/chores`, add `.github/workflows/board-chores.yml` from the example workflow, with `owner: <owner>`, `uses: mike-bronner/workbench-board@<tag>`, and no `flare-token` when the merged settings file maps no Flare project. Its `env` sets only `GITHUB_TOKEN`, and the triage identity's secret from the secret of that name. Push the branch, and open a pull request with `gh pr create`.
+   - Tell the person that each run adds the served repositories' open issues to their boards, up to 50 a run, in the first state. Give the person the pull request's url, and wait until they say it is merged.
+   - Run `gh workflow run board-chores.yml --repo <owner>/.github`. Find that run with `gh run list --repo <owner>/.github --workflow board-chores.yml --event workflow_dispatch --limit 1`, and wait for it with `gh run watch <run id> --repo <owner>/.github --exit-status`.
+   - Show the person what each chore printed, from `gh run view <run id> --repo <owner>/.github --log`.
+   - Done when: a run of `board-chores.yml` started by `workflow_dispatch` has succeeded.
+
 ## Run the server locally
 
 You need Node.js 22 or later and git.
@@ -42,7 +153,7 @@ A team keeps its settings in `.workbench-board.yml` in the board owner's `.githu
 
 A settings file governs only its own owner. Every board it defines must belong to that owner, and every repository it lists must belong to that owner too. A file that names another owner's board or repository is refused, and the error names the field. So one owner's file can never reach, break or override another owner's boards.
 
-The server loads an owner's settings the first time a tool touches one of the owner's repositories or boards, and keeps them only when they load cleanly. To load some owners at start, so that a list or a description covers them before any of their items is touched, name them in `WORKBENCH_BOARD_OWNERS`, separated by commas or spaces. An owner named there must have a settings file.
+The server loads an owner's settings the first time a tool touches one of the owner's repositories or boards, and keeps them only when they load cleanly. When the owner has no settings file, the server looks for it again later, so a file merged in the meantime is used without a restart. A call that names the owner, or one of its repositories, looks again at once. A call that names no owner looks again only for owners last checked at least 60 seconds earlier, at most 5 of them, the ones checked longest ago first. To load some owners at start, so that a list or a description covers them before any of their items is touched, name them in `WORKBENCH_BOARD_OWNERS`, separated by commas or spaces. An owner named there must have a settings file.
 
 A settings file names identities on the machine that runs the server: a gh login on your own machine, and any environment variable in CI. So an agent steered to another owner's repository can act there as your account, or as the token in any environment variable of a CI run, if that owner's file names it. It can do only what that account or token may already do there, such as comment on public issues.
 
@@ -74,7 +185,7 @@ identities:
     privateKey:
       keychain: # read on your own machine
         service: workbench-board
-        account: build-app
+        account: acme/build-app
       env: BUILD_APP_KEY # read in CI
   build-token:
     mode: token # the gh CLI login on your own machine
@@ -208,9 +319,11 @@ It never renames, reorders, retypes or deletes an existing field, option or issu
 
 ### Settings proposal
 
-`propose_settings` and `open_settings_pr` help a new team write its settings file. Like the setup tools, they take no `role`, act as the person who runs them through gh, take an optional `login`, and refuse in CI before they read or call anything.
+`list_boards`, `propose_settings` and `open_settings_pr` help a new team write its settings file. Like the setup tools, they take no `role`, act as the person who runs them through gh, take an optional `login`, and refuse in CI before they read or call anything.
 
-`propose_settings` reads a board, by `owner` and `project`, and proposes settings for it. The answer is data that an agent shows the person and adjusts with them:
+`list_boards` takes an `owner`, an organization or a user account, and lists its open boards in `boards`, each with its `number` and `title`, in number order. It leaves closed boards out, and `message` says how many it left out. The agent shows the person these boards, and the person picks one or more. It reads at most 1,000 boards, and `all_boards_read` is false when the owner has more. An owner with no open board is a normal answer with an empty `boards` list, and `message` says that the owner has no open board that the setup login can read. When the read stopped at that limit, `message` says instead that no open board was found among the boards read. A gh login with no usable token is refused with only `the credentials of the setup login are not available`. An owner that GitHub cannot find, and a read that GitHub refuses, such as for a token without the project scope, are refused with a message that starts with `the boards of <owner> cannot be read` and says which of the two happened.
+
+`propose_settings` reads one board, by `owner` and `project`, or several boards of one owner, by `owner` and `projects`, and proposes one settings file for them. The answer is data that an agent shows the person and adjusts with them. With `project`, the fields below describe that board at the top level of the answer. With `projects`, `boards` holds them for each board, with the repositories the board serves in `repos` and that board's `notes`:
 
 - `states` maps the eight logical states `triage`, `backlog`, `ready`, `development`, `review`, `approved`, `escalated` and `done` to the board's own Status columns, in that order, matched by common names in any case:
   - `triage`: Triage, Inbox, New, Needs triage or Untriaged.
@@ -223,20 +336,24 @@ It never renames, reorders, retypes or deletes an existing field, option or issu
   - `done`: Done, Complete, Completed, Closed, Shipped or Released.
 
   A state with no matching column gets a new column name, with `on_board: false`. `setup_board` adds that column after the settings are merged. `unmapped_columns` names each board column that no state maps to.
-- `repos_on_board` lists the owner's repositories whose issues or pull requests are on the board. `other_owner_repos` lists those of other owners, which a settings file cannot govern, so they are left out. Pass `repos` to add repositories, as on a new board with no items. A board with no repository of the owner, and none passed, is refused.
+- `repos_on_board` lists the owner's repositories whose issues or pull requests are on the board. `other_owner_repos` lists those of other owners, which a settings file cannot govern, so they are left out. With `project`, pass `repos` to add repositories, as on a new board with no items. A board with no repository of the owner, and none passed, is refused.
+- One board serves each repository, because the tools find an item's board through its repository. With `projects`, a repository that several chosen boards hold is shared, and `shared_repos` names each one with the `boards` that hold it and the board it is `served_by`. While a shared repository has no board, the answer lists it in `inputs_needed` as `repo_boards.<repo>`, and holds no `proposal` and no `file`. The tool never picks that board: the person does. That answer still holds `boards`, with each board's facts and `notes` but no `repos`, and `shared_repos`. When a board has more items than were read, its notes say that a repository it holds may be shared without being listed in `shared_repos`. Pass `repo_boards`, a map from each repository to the project number of the board that serves it, for at most 100 repositories. It also places a repository that no chosen board holds yet. It also moves a repository that only one chosen board holds onto another chosen board, because the person chooses which board serves it. A chosen board left with no repository is refused, with how to give it one or leave it out.
 - The roles and their transitions:
   - `lestrade`, of kind triage, moves from triage to backlog or escalated.
   - `watson`, of kind build, moves from ready to development, from development to review or triage, and from approved to review. It also moves from ready, development, review or approved to escalated. Its `lane` is `ready` and `development`, so approved items stay out of its pick, although it moves them back to review.
   - `holmes`, of kind review, moves from review to approved, development or escalated.
 
   The proposal gives no role a move to `done`. A merge or a person moves an item there.
-- On an organization, the identities default to two Apps: `build-app` for lestrade and watson, and `review-app` for holmes, because GitHub refuses a review by the pull request's author. Pass `build_app_id` and `review_app_id`, which `init` prints when it creates each App. An App id not given stays `null` and is listed in `inputs_needed`, and no file is offered until every one is filled. Pass `identities: tokens` for two token identities instead. A user-owned board always uses token identities, and asking for Apps there is refused.
+- On an organization, the identities default to two Apps: `build-app` for lestrade and watson, and `review-app` for holmes, because GitHub refuses a review by the pull request's author. Each reads its key from the Keychain entry that `init` writes for the owner, `<owner>/build-app` or `<owner>/review-app` with the owner in lowercase, and in CI from `BUILD_APP_KEY` or `REVIEW_APP_KEY`. Pass `build_app_id` and `review_app_id`, which `init` prints when it creates each App. An App id not given stays `null` and is listed in `inputs_needed`, and no file is offered until every one is filled. Pass `identities: tokens` for two token identities instead. A user-owned board always uses token identities, and asking for Apps there is refused.
+- When the owner already has a settings file, an App proposal keeps the App identities that its build and review roles use: their names, App ids, Keychain entries and environment names. A note says which were kept. A `build_app_id` or `review_app_id` that differs from a kept App id is refused, and so is a file that gives one App name to only one of the two roles when the proposal would add a new App of that name. An existing file that cannot be read, or is not valid, is refused too. Repair the file, or pass an edited proposal back.
 - The claim fields are `Claimed by` and `Claimed at`, stale after 240 minutes, and the Flare map is empty.
 - `lanes` gives each role's lane, as `list_items` and `next_items` use it.
 - `fields` gives each board's fields map, keyed `owner#project`, with `priority` filled as `Priority` when the proposal leaves it out.
 - `notes` says in plain words what the person should know, and `file` holds the exact YAML once no input is needed.
 
-Pass an edited proposal back in `proposal`, with `owner`, to check it without reading the board. Every proposal, generated or edited, is checked by the settings loader with the owner's rules before it is offered, and an invalid one is refused with the loader's messages, which never repeat a secret.
+When the owner already has a settings file, the proposal replaces all of it. Apart from the kept App identities, it takes nothing from that file. `existing_file_changes` then names, one sentence each, what the proposal would drop or change: boards left out, with their repositories and how to keep them, repositories no longer served or moved, Status names, field names, identities, roles, claims and Flare entries. A changed role part, such as a lane or the transitions, is named with its old and new value. It is a warning, and the person decides. It also appears while a shared repository has no board, and it is absent when nothing is lost or the owner has no file.
+
+Pass an edited proposal back in `proposal`, with `owner`, to check it without reading the board. The check compares it with the existing settings file and returns `existing_file_changes` in the same way. When that file cannot be read or is not valid, the check still runs, and `existing_file_problem` says why nothing was compared. Every proposal, generated or edited, is checked by the settings loader with the owner's rules before it is offered, and an invalid one is refused with the loader's messages, which never repeat a secret.
 
 `open_settings_pr` takes the `owner` and the `proposal` the person accepted. It refuses a proposal with an input still needed, and checks the exact file with the loader before it writes anything. Then, in `<owner>/.github`, it:
 
@@ -256,6 +373,7 @@ npx -y github:mike-bronner/workbench-board#<tag> init review --org acme --secret
 ```
 
 - `build` creates the App that lestrade and watson act as. `review` creates the App that holmes acts as.
+- `--org` takes the organization's GitHub login. Any other name, such as one with a slash or a space, is refused before `init` searches the Keychain or opens a page.
 - `--name` sets the App's name. It is `<org> workbench <build|review>` by default.
 - `--secret-org-repos` sets the private key as an organization Actions secret, visible to the named repositories only. `--secret-repos` sets it as a secret on each named repository of the organization. Both take names separated by commas.
 
@@ -264,18 +382,18 @@ The person clicks only two buttons:
 1. `init` starts a one-time listener on `127.0.0.1`, on a free port, and opens its page in the browser. The page posts the App's manifest to GitHub's new-App page for the organization. A random state value is on the form's action address, because GitHub refuses a redirect address with a query. The manifest has no webhook, because GitHub refuses a loopback webhook address.
 2. The person clicks **Create GitHub App**. GitHub sends the browser back to the listener with a code and the state. The listener refuses a request with a missing or wrong state, a request on another host name, and any method but GET. It accepts one matching request, and exchanges its code for the App's id, slug and private key right away.
 3. `init` prints the App id and slug, which are not secret. Pass the id to `propose_settings`.
-4. It stores the private key in the Keychain, with the service `workbench-board` and the account `build-app` or `review-app`, as the proposed settings name it. The key goes to `security -i` on standard input, never as an argument. `init` reads the entry back to confirm it.
+4. It stores the private key in the Keychain, with the service `workbench-board` and the account `<org>/build-app` or `<org>/review-app`, with the organization's name in lowercase, as the proposed settings name it. Each organization has its own entries, so one Mac holds the keys of several organizations, and a server that serves them signs each organization's calls with its own App's key. A settings file may name any other entry, such as the older shared `build-app` and `review-app`. The key goes to `security -i` on standard input, never as an argument. `init` reads the entry back to confirm it.
 5. When Actions targets are named, it pipes the key into `gh secret set` on standard input, as `BUILD_APP_KEY` or `REVIEW_APP_KEY`. Otherwise it says that no Actions secret was set, and prints a command that sets one later from the Keychain without printing the key:
 
    ```sh
-   security find-generic-password -s workbench-board -a build-app -w | gh secret set BUILD_APP_KEY --repo acme/api
+   security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo acme/api
    ```
 
    A secret set with this command holds the key hex-encoded, as the Keychain stores it. A secret set through named targets holds the PEM text. workbench-board reads both forms.
 
 6. It opens the App's install page. The person clicks **Install**: no GitHub API installs an App. GitHub sends the browser back to the listener with the installation id. `init` accepts it only when GitHub confirms, for the App's own token, that the installation is of this App on the organization. Then the listener shuts down.
 
-The private key never appears in the output, an error, a log, a file or a command line. `init` refuses in CI, refuses when the Keychain already holds the App's entry, and refuses Actions targets when gh is not installed, all before it creates anything. Each step waits 15 minutes for the browser. An App created on the GitHub page after the first wait has ended has no stored key: delete it in the organization's App settings before you run `init` again. When the Keychain store fails, the App exists without a usable key: delete it in the organization's App settings and run `init` again.
+The private key never appears in the output, an error, a log, a file or a command line. `init` refuses in CI, refuses when the Keychain already holds the organization's entry for that App, and refuses Actions targets when gh is not installed, all before it creates anything. Each step waits 15 minutes for the browser. An App created on the GitHub page after the first wait has ended has no stored key: delete it in the organization's App settings before you run `init` again. When the Keychain store fails, the App exists without a usable key: delete it in the organization's App settings and run `init` again.
 
 ### Permissions
 
@@ -298,7 +416,7 @@ The tools need them as follows:
 - **Pull requests write:** `submit_review`, and `add_comment` on a pull request's conversation, whether the item is the pull request or `pull_request` names it. GitHub answers 403 "Resource not accessible by integration" to that comment from an App without it. The build App gets it for that comment. It gives a build role no review: `submit_review` refuses every role whose kind is not `review` before it reads or writes anything. Agents open pull requests with a person's credentials, so without that check a build App could approve them. A build App that an earlier `init` created has pull requests read. Change it to write in the App's settings on GitHub, then accept the new permission on the installation.
 - **Contents read:** no tool reads repository contents as an App today. `next_items` reads the commit messages of linked pull requests, and GitHub may require Contents read for an App to read them. Confirm this on the first live run.
 
-`check_setup`, `setup_board`, `propose_settings` and `open_settings_pr` act as the person's gh login, so they need no App permission.
+`check_setup`, `setup_board`, `list_boards`, `propose_settings` and `open_settings_pr` act as the person's gh login, so they need no App permission.
 
 ## Identity rules
 
@@ -333,7 +451,7 @@ name: Board chores
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -352,6 +470,8 @@ jobs:
           BUILD_APP_KEY: ${{ secrets.BUILD_APP_KEY }}
           BUILD_TOKEN: ${{ secrets.BUILD_TOKEN }}
 ```
+
+The schedule asks for four runs an hour, at minutes away from the start of the hour and its quarters, when GitHub's scheduler is most loaded. GitHub can start a scheduled run late, or skip it. `workflow_dispatch` lets you start a run by hand, such as with `gh workflow run`.
 
 To run the chores at different times, give each its own job or workflow, and name its chores, such as `chores: claims`.
 
