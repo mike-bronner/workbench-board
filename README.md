@@ -2,7 +2,7 @@
 
 workbench-board is a Model Context Protocol (MCP) server that lets dev-team agents work a GitHub Projects board. It runs on your own machine over stdio, so there is no hosted server to deploy. The same repository is a GitHub Action, `mike-bronner/workbench-board@v1`, that runs a team's board chores on a schedule.
 
-This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, proposes a settings file for a new board and opens a pull request that adds it, and creates a team's build and review GitHub Apps.
+This release reads boards, picks the next items a role should work, claims and releases items, moves items between states, comments, reviews pull requests, sets board fields, sets and ticks acceptance criteria, creates issues, marks blockers, closes duplicates, checks and repairs a configured board, proposes a settings file for a new board and opens a pull request that adds it, opens a pull request that adds the board chores workflow, and creates a team's build and review GitHub Apps.
 
 ## Onboard a new owner
 
@@ -34,7 +34,7 @@ Rules:
 
 ### Who does what
 
-- **The person:** keeps or replaces an existing settings file, picks the boards, places each shared repository, accepts the proposal, clicks **Create GitHub App** and **Install** for each App, and merges two pull requests. When a step asks for it, they also restart the agent client, refresh their gh login, decide whether to create the `.github` repository, change the version of an existing server entry, and, on a user-owned board, name and sign in a second gh login and set the `BUILD_TOKEN` secret.
+- **The person:** keeps or replaces an existing settings file, picks the boards, places each shared repository, accepts the proposal, clicks **Create GitHub App** and **Install** for each App, and merges two pull requests. When a step asks for it, they also restart the agent client, refresh their gh login, decide whether to create the `.github` repository, change the version of an existing server entry, decide whether a different chores workflow file is replaced, set the `FLARE_TOKEN` secret when the settings map a Flare project, and, on a user-owned board, name and sign in a second gh login and set the `BUILD_TOKEN` secret.
 - **The agent:** does every other step: it checks the requirements, adds the server, calls the tools, creates the `.github` repository when the person says yes, runs `init`, opens both pull requests, repairs the boards, and runs the chores once.
 
 ### A user-owned board
@@ -44,7 +44,7 @@ GitHub Apps cannot reach a user-owned board, so the settings use two token ident
 - Skip step 5. `propose_settings` proposes `build-token` and `review-token`.
 - GitHub refuses a review by the pull request's author, so `review-token` needs a gh login other than `build-token`'s. The person names a second gh login, which needs write access to the served repositories and to each board. They sign it in with `gh auth login`, then switch back to their own login with `gh auth switch --user <their login>`, because later steps act as gh's active login. In step 6, set `login` on each token identity, with the second login on `review-token`.
 - In CI, the chores act as `BUILD_TOKEN`. The person creates a classic personal access token with the `repo` and `project` scopes. Then they run `gh secret set BUILD_TOKEN --repo <owner>/.github` in their own terminal, and paste the token where gh asks for it.
-- The workflow in step 9 sets `BUILD_TOKEN` instead of `BUILD_APP_KEY`.
+- In step 9, `open_chores_pr` names `BUILD_TOKEN` as the secret instead of `BUILD_APP_KEY`.
 
 ### Onboarding steps
 
@@ -105,12 +105,15 @@ GitHub Apps cannot reach a user-owned board, so the settings use two token ident
    - When a role has `app_installed: false`, the person installs that App on `<owner>`. The server keeps that answer until it restarts, so ask the person to restart the client before you call `check_setup` again.
    - Show each `workflows` warning. The person fixes it in the project's Workflows on GitHub.
    - Done when: no board has an `error`, `needs_setup` or a conflict, and every role resolves and can read its board.
-9. **Add the chores workflow and run it once.** The agent opens the pull request, the person merges it, and the agent runs it. Read "Run the chores as a GitHub Action".
-   - Read the merged settings file. The identity of the triage role, `lestrade`, names the secret: `privateKey.env` for an App, with its Keychain entry in `privateKey.keychain`, or `env` for a token identity. For a new App these are `BUILD_APP_KEY` and `workbench-board` with `<owner>/build-app`. Use the names the file gives in the commands below.
-   - Run `gh secret list --repo <owner>/.github`. It must list that secret. When an App's secret is missing, run `security find-generic-password -s <service> -a <account> -w | gh secret set <secret> --repo <owner>/.github`. That pipe never shows the key. When `BUILD_TOKEN` is missing, the person sets it, as "A user-owned board" says.
-   - Run `gh api repos/<owner>/.github/contents/.github/workflows/board-chores.yml`. When the file exists, skip to the run. A 404 means it is missing. When `gh pr list --repo <owner>/.github --state open --head workbench-board/chores` lists a pull request, open no other one.
-   - Otherwise clone `<owner>/.github` into a temporary folder. On the branch `workbench-board/chores`, add `.github/workflows/board-chores.yml` from the example workflow, with `owner: <owner>`, `uses: mike-bronner/workbench-board@<tag>`, and no `flare-token` when the merged settings file maps no Flare project. Its `env` sets only `GITHUB_TOKEN`, and the triage identity's secret from the secret of that name. Push the branch, and open a pull request with `gh pr create`.
-   - Tell the person that each run adds the served repositories' open issues to their boards, up to 50 a run, in the first state. Give the person the pull request's url, and wait until they say it is merged.
+9. **Add the chores workflow and run it once.** The agent opens the pull request, the person merges it, and the agent runs it. Read "Chores workflow" and "Run the chores as a GitHub Action".
+   - Call `open_chores_pr` with `owner` and `ref` set to `<tag>`. It builds `.github/workflows/board-chores.yml` from the merged settings file, and opens a pull request on the branch `workbench-board/chores`. Every answer that opens no pull request names its next step in `next`. The cases are these:
+     - A pull request on that branch is already open: the tool returns it and opens no other. When `file_matches` is false, that pull request holds another file, such as one written by hand, and `differences` shows what differs. Show the person the differences. They merge that pull request, or close it and delete its branch, and then you call `open_chores_pr` again.
+     - The message says the default branch already holds this workflow file: there is nothing to open. Go on to the secret check, then skip the merge and start the run.
+     - The answer has `differences`: the default branch holds a different workflow file, and the tool opened nothing. Show the person the differences. When they want the file replaced, call `open_chores_pr` again with `replace: true`. When they keep their file, check that its `env` and `with` read the secrets that `secrets` names, go on to the secret check, then skip the merge and start the run.
+     - The tool refuses: show its message and do the next step it names. A ref that is no tag or commit of `mike-bronner/workbench-board` means that `<tag>` is wrong, so ask the person for the right one. A refusal about the `workflow` scope means the person runs `gh auth refresh -s workflow`. A refusal about a leftover branch `workbench-board/chores` names commits that the default branch lacks. Show it to the person. When they say nothing on it is needed, delete it with the command the message gives, then call the tool again.
+   - `secrets` names each Actions secret that the workflow reads, and `required` says whether every run needs it. Run `gh secret list --repo <owner>/.github`. It must list each required one. When an App's key is missing, take the Keychain entry from `privateKey.keychain` of that App identity in the merged settings file, and run `security find-generic-password -s <service> -a <account> -w | gh secret set <secret> --repo <owner>/.github`. That pipe never shows the key. For a new App these are `workbench-board` with `<owner>/build-app`, and `BUILD_APP_KEY`. When the triage identity's `BUILD_TOKEN` is missing, the person sets it, as "A user-owned board" says. When `FLARE_TOKEN` is missing, the person runs `gh secret set FLARE_TOKEN --repo <owner>/.github` in their own terminal and pastes a Flare token with the read scope.
+   - A fallback token of the triage role is required when any board in the settings is user-owned, because every run acts as it there. Otherwise it has `required: false`: it is needed only on a board whose owner has no installation of the triage role's App. Then tell the person so, and ask them to set it only when a board is such a case, so nobody creates a token for nothing.
+   - Show the person the `warning`: each run adds the served repositories' open issues to their boards, up to 50 a run, in the first state. When a pull request was opened or returned, give the person its url, and wait until they say it is merged.
    - Run `gh workflow run board-chores.yml --repo <owner>/.github`. Find that run with `gh run list --repo <owner>/.github --workflow board-chores.yml --event workflow_dispatch --limit 1`, and wait for it with `gh run watch <run id> --repo <owner>/.github --exit-status`.
    - Show the person what each chore printed, from `gh run view <run id> --repo <owner>/.github --log`.
    - Done when: a run of `board-chores.yml` started by `workflow_dispatch` has succeeded.
@@ -363,6 +366,41 @@ Pass an edited proposal back in `proposal`, with `owner`, to check it without re
 
 It never writes the default branch, never merges, and never creates a repository. When `<owner>/.github` is missing, it says so and how to create it. A second run for the same proposal opens no second pull request: it returns the one that is open. When the default branch already holds the same file, it opens nothing. When GitHub refuses the pull request because a settings branch left from an earlier run is already part of the default branch, it names that branch to delete.
 
+### Chores workflow
+
+`open_chores_pr` opens a pull request that adds the workflow of "Run the chores as a GitHub Action" to `<owner>/.github`, as `.github/workflows/board-chores.yml`. Like the settings tools, it takes no `role`, acts as the person's gh login, takes an optional `login`, and refuses in CI before it reads or calls anything.
+
+It takes the `owner` and a `ref`, the version of workbench-board that the workflow runs. A `ref` is a release tag, such as `v1.2.0`, or a full 40-character commit SHA. A missing `ref`, a short SHA and a branch, such as `main`, are refused before anything is read, with what to pass instead. Then, before anything else, the tool reads `mike-bronner/workbench-board`. A tag must exist there. A commit must be in the history of that repository's default branch, because GitHub also answers for a commit that exists only in a fork, and the workflow would run that code with the triage identity's secret. So a typo, a fork's commit, or a branch with a version-like name such as `v2-dev`, is refused before any write. A moving tag, such as `v1`, is allowed. The file is built from the settings file merged on the default branch:
+
+- `owner` and `uses: mike-bronner/workbench-board@<ref>`. An owner that YAML would read as a number or a boolean is quoted.
+- `GITHUB_TOKEN` from the run's own token, and the secret of the triage role's identity: `privateKey.env` for an App, or `env` for a token identity. When that role has a fallback token identity, its `env` too. Each is set from the Actions secret of the same name.
+- `flare-token` from the secret `FLARE_TOKEN`, only when the settings map a Flare project.
+- The schedule and permissions of the example workflow.
+
+No value from the input or the settings can change the structure of the file, because the owner, the `ref` and each environment name are checked against fixed patterns first. GitHub treats secret names in any letter case as one secret. So the tool refuses settings in which:
+
+- a triage secret starts with `GITHUB_`, because GitHub allows no such secret name;
+- a triage secret is named `FLARE_TOKEN` in any letter case while a Flare project is mapped, because the workflow would pass a GitHub credential to Flare;
+- the fallback token's name matches the App's key name in any letter case, because one secret cannot hold both.
+
+The answer names each Actions secret in `secrets`, with what it holds and whether every run needs it in `required`. A fallback token is required when any board in the settings is user-owned, because every run acts as it there. Otherwise it is not required: the Action reads it only on a board whose owner has no installation of the App. `warning` says that each run adds the served repositories' open issues to their boards, up to 50 a run. `file` holds the generated file, and `next` names the next step. The pull request body says the same in plain words, and says to check the secrets before the merge and to start the first run after it. For a commit SHA, the body says that a newer version runs only after someone changes the line. For a tag, it says that the run follows the tag when the tag moves. The tool never sets or reads a secret.
+
+In `<owner>/.github`, it:
+
+- Returns the open pull request on the branch `workbench-board/chores` when there is one, and opens no other. `file_matches` says whether that pull request holds the generated file, and `differences` says what differs when it does not.
+- Opens nothing when the default branch already holds the same file, and says that there is nothing to do.
+- Opens nothing when the default branch holds a different workflow file, and reports in `differences` the lines that only one of the two files holds, at most 20 of each. A line that looks like a secret is withheld. When the files hold the same lines, `other` says whether they differ in line endings, the final newline, blank lines, or the order or repetition of lines. With `replace: true`, it opens a pull request that replaces the file, and the body says so.
+- Otherwise prepares the branch, adds the file there, and opens a pull request into the default branch.
+
+It prepares the branch `workbench-board/chores` like this:
+
+- When the branch is missing, it creates it from the default branch. A refused creation is reported as GitHub gave it.
+- When the branch has no commit that the default branch lacks, it reuses it. When the branch also lacks commits of the default branch, it first moves the branch forward to the default branch, without force. The answer then has `branch_moved: true`, and its message says so. A refusal after the move says so too.
+- When the branch holds only its own writes of the workflow file, on the current default branch, as after an interrupted run, it resumes there.
+- Otherwise, such as after an earlier pull request that was squash merged or closed, it opens nothing, and names the branch and the command to delete it. It never deletes a branch it did not create in the same call, because that branch can hold a person's work.
+
+It never writes the default branch, never merges, and never creates a repository. When the settings file is missing on the default branch, when `<owner>/.github` is missing, and when it has no commit yet, it says so and what to do next. GitHub refuses to write a workflow file for a token without the `workflow` scope, and can answer with 404 or 403 without naming the scope. The tool then says to run `gh auth refresh -s workflow`, and opens no pull request. When it created the branch in the same call, it deletes it again, or says that the branch stays and the next run reuses it.
+
 ## Create the Apps
 
 Each team creates its own two Apps on its organization. No App is public, and no two Apps share a key. Run `init` once for each App, on a Mac, as a person who can create Apps on the organization:
@@ -416,7 +454,7 @@ The tools need them as follows:
 - **Pull requests write:** `submit_review`, and `add_comment` on a pull request's conversation, whether the item is the pull request or `pull_request` names it. GitHub answers 403 "Resource not accessible by integration" to that comment from an App without it. The build App gets it for that comment. It gives a build role no review: `submit_review` refuses every role whose kind is not `review` before it reads or writes anything. Agents open pull requests with a person's credentials, so without that check a build App could approve them. A build App that an earlier `init` created has pull requests read. Change it to write in the App's settings on GitHub, then accept the new permission on the installation.
 - **Contents read:** no tool reads repository contents as an App today. `next_items` reads the commit messages of linked pull requests, and GitHub may require Contents read for an App to read them. Confirm this on the first live run.
 
-`check_setup`, `setup_board`, `list_boards`, `propose_settings` and `open_settings_pr` act as the person's gh login, so they need no App permission.
+`check_setup`, `setup_board`, `list_boards`, `propose_settings`, `open_settings_pr` and `open_chores_pr` act as the person's gh login, so they need no App permission.
 
 ## Identity rules
 
@@ -444,7 +482,7 @@ Inputs:
 
 The settings name each identity's environment variable, and the workflow sets each one from an Actions secret. The settings reader reads `GITHUB_TOKEN`. No output names a secret, or the environment variable or input that holds one. Flare's own error messages are never shown, only its status code.
 
-An example workflow for the owner `acme`, kept in `acme/.github`, so that the run's own token can read the settings. Its triage role acts as the `build-app` identity, with the `build-token` fallback:
+An example workflow for the owner `acme`, kept in `acme/.github`, so that the run's own token can read the settings. Its triage role acts as the `build-app` identity, with the `build-token` fallback, and its settings map a Flare project. `open_chores_pr` writes this file for an owner, and a test fails when this example differs from the file it generates for these settings:
 
 ```yaml
 name: Board chores
