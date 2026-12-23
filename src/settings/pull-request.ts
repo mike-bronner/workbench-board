@@ -26,7 +26,7 @@ type Pull = z.output<typeof pullAnswer>;
 
 const pullOf = ({ number, html_url }: Pull) => ({ number, url: html_url });
 
-async function unlessMissing<T>(
+export async function unlessMissing<T>(
 	read: () => Promise<T>,
 	statuses = [404],
 ): Promise<T | null> {
@@ -40,14 +40,159 @@ async function unlessMissing<T>(
 	}
 }
 
-function missingRepo(owner: string, identity: string): string {
+function missingRepo(owner: string, identity: string, tool: string): string {
 	return [
 		`GitHub finds no ${settingsRepo} repository of ${owner} that ${identity} can read, so no pull request was opened.`,
 		`This tool never creates that repository, because creating a repository for ${owner} is your decision.`,
 		`To create it, run gh repo create ${owner}/${settingsRepo} --public --add-readme, or create a repository named ${settingsRepo} under ${owner} on GitHub with a README.`,
 		"A public repository lets CI read the settings with the GitHub Actions token.",
-		"Then run open_settings_pr again.",
+		`Then run ${tool} again.`,
 	].join(" ");
+}
+
+export const refPath = (ref: string) =>
+	ref.split("/").map(encodeURIComponent).join("/");
+
+interface FileProposal {
+	text: string;
+	title: string;
+	body: string;
+	branchReady?: boolean;
+	refusedWrite?: (error: GitHubError) => Promise<Error | undefined>;
+}
+
+export async function fileBranch(
+	github: GitHubApi,
+	owner: string,
+	path: string,
+	branch: string,
+	tool: string,
+	kind: string,
+) {
+	const base = `/repos/${encodeURIComponent(owner)}/${settingsRepo}`;
+	const repository = await unlessMissing(() => github.rest("GET", base));
+	if (repository === null) {
+		throw new BoardError(missingRepo(owner, github.identity, tool));
+	}
+	const main = parsed(repoAnswer, repository, "repository").default_branch;
+	if (same(branch, main)) {
+		throw new BoardError(
+			`the default branch of ${owner}/${settingsRepo} has the name of the ${kind} branch, so no pull request was opened`,
+		);
+	}
+
+	const openPull = async () => {
+		const query = new URLSearchParams({
+			state: "open",
+			head: `${owner}:${branch}`,
+		});
+		const pulls = parsed(
+			z.array(pullAnswer),
+			await github.rest("GET", `${base}/pulls?${query}`),
+			"pull request list",
+		);
+		return pulls[0] === undefined ? null : pullOf(pulls[0]);
+	};
+
+	const readFile = async (ref: string) => {
+		const answer = await unlessMissing(() =>
+			github.rest(
+				"GET",
+				`${base}/contents/${path}?${new URLSearchParams({ ref })}`,
+			),
+		);
+		if (answer === null) return null;
+		const file = parsed(fileAnswer, answer, `${kind} file`);
+		return {
+			sha: file.sha,
+			text: Buffer.from(file.content, "base64").toString("utf8"),
+		};
+	};
+
+	const headSha = async () => {
+		const head = await unlessMissing(
+			() => github.rest("GET", `${base}/git/ref/heads/${refPath(main)}`),
+			[404, 409],
+		);
+		if (head === null) {
+			throw new BoardError(
+				`${owner}/${settingsRepo} has no commit on its default branch yet, so no pull request was opened. Add a first commit, such as a README, then run ${tool} again.`,
+			);
+		}
+		return parsed(refAnswer, head, "branch").object.sha;
+	};
+
+	const open = async (proposal: FileProposal) => {
+		if (proposal.branchReady !== true) {
+			const sha = await headSha();
+			await unlessMissing(
+				() =>
+					github.rest("POST", `${base}/git/refs`, {
+						ref: `refs/heads/${branch}`,
+						sha,
+					}),
+				[422],
+			);
+		}
+
+		const onBranch = await readFile(branch);
+		if (onBranch?.text !== proposal.text) {
+			try {
+				parsed(
+					putAnswer,
+					await github.rest("PUT", `${base}/contents/${path}`, {
+						message: proposal.title,
+						content: Buffer.from(proposal.text, "utf8").toString("base64"),
+						branch,
+						...(onBranch === null ? {} : { sha: onBranch.sha }),
+					}),
+					`${kind} file write`,
+				);
+			} catch (error) {
+				if (error instanceof GitHubError) {
+					const refusal = await proposal.refusedWrite?.(error);
+					if (refusal !== undefined) throw refusal;
+				}
+				throw error;
+			}
+		}
+
+		let pull: Pull;
+		try {
+			pull = parsed(
+				pullAnswer,
+				await github.rest("POST", `${base}/pulls`, {
+					title: proposal.title,
+					head: branch,
+					base: main,
+					body: proposal.body,
+				}),
+				"pull request",
+			);
+		} catch (error) {
+			if (!(error instanceof GitHubError && error.status === 422)) throw error;
+			const raced = await openPull();
+			if (raced === null) {
+				const compared = await github
+					.rest(
+						"GET",
+						`${base}/compare/${[main, branch].map(refPath).join("...")}`,
+					)
+					.then((answer) => compareAnswer.safeParse(answer))
+					.catch(() => null);
+				if (compared?.success === true && compared.data.ahead_by === 0) {
+					throw new BoardError(
+						`the branch ${branch} in ${owner}/${settingsRepo} is already part of ${main}, so GitHub opens no pull request from it. Delete that branch, then run ${tool} again.`,
+					);
+				}
+				throw error;
+			}
+			return { created: false as const, pull_request: raced };
+		}
+		return { created: true as const, pull_request: pullOf(pull) };
+	};
+
+	return { base, main, openPull, readFile, headSha, open };
 }
 
 function describe(settings: Settings, owner: string, replaced: string | null) {
@@ -97,59 +242,28 @@ export async function openSettingsPullRequest(
 	text: string,
 	settings: Settings,
 ) {
-	const base = `/repos/${encodeURIComponent(owner)}/${settingsRepo}`;
-	const repository = await unlessMissing(() => github.rest("GET", base));
-	if (repository === null) {
-		throw new BoardError(missingRepo(owner, github.identity));
-	}
-	const main = parsed(repoAnswer, repository, "repository").default_branch;
 	const branch = `workbench-board/settings-${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
-	if (same(branch, main)) {
-		throw new BoardError(
-			`the default branch of ${owner}/${settingsRepo} has the name of the settings branch, so no pull request was opened`,
-		);
-	}
+	const repository = await fileBranch(
+		github,
+		owner,
+		settingsPath,
+		branch,
+		"open_settings_pr",
+		"settings",
+	);
+	const { main } = repository;
+	const alreadyOpen = (pull_request: ReturnType<typeof pullOf>) => ({
+		created: false,
+		pull_request,
+		branch,
+		message:
+			"a pull request for this proposal is already open, so no second one was opened",
+	});
 
-	const openPull = async () => {
-		const query = new URLSearchParams({
-			state: "open",
-			head: `${owner}:${branch}`,
-		});
-		const pulls = parsed(
-			z.array(pullAnswer),
-			await github.rest("GET", `${base}/pulls?${query}`),
-			"pull request list",
-		);
-		return pulls[0] === undefined ? null : pullOf(pulls[0]);
-	};
+	const existing = await repository.openPull();
+	if (existing !== null) return alreadyOpen(existing);
 
-	const readFile = async (ref: string) => {
-		const answer = await unlessMissing(() =>
-			github.rest(
-				"GET",
-				`${base}/contents/${settingsPath}?${new URLSearchParams({ ref })}`,
-			),
-		);
-		if (answer === null) return null;
-		const file = parsed(fileAnswer, answer, "settings file");
-		return {
-			sha: file.sha,
-			text: Buffer.from(file.content, "base64").toString("utf8"),
-		};
-	};
-
-	const existing = await openPull();
-	if (existing !== null) {
-		return {
-			created: false,
-			pull_request: existing,
-			branch,
-			message:
-				"a pull request for this proposal is already open, so no second one was opened",
-		};
-	}
-
-	const current = await readFile(main);
+	const current = await repository.readFile(main);
 	if (current?.text === text) {
 		return {
 			created: false,
@@ -159,86 +273,16 @@ export async function openSettingsPullRequest(
 		};
 	}
 
-	const head = await unlessMissing(
-		() =>
-			github.rest(
-				"GET",
-				`${base}/git/ref/heads/${main.split("/").map(encodeURIComponent).join("/")}`,
-			),
-		[404, 409],
-	);
-	if (head === null) {
-		throw new BoardError(
-			`${owner}/${settingsRepo} has no commit on its default branch yet, so no pull request was opened. Add a first commit, such as a README, then run open_settings_pr again.`,
-		);
-	}
-	await unlessMissing(
-		() =>
-			github.rest("POST", `${base}/git/refs`, {
-				ref: `refs/heads/${branch}`,
-				sha: parsed(refAnswer, head, "branch").object.sha,
-			}),
-		[422],
-	);
-
-	const onBranch = await readFile(branch);
-	const title = `${current === null ? "Add" : "Replace"} the workbench-board settings`;
-	if (onBranch?.text !== text) {
-		parsed(
-			putAnswer,
-			await github.rest("PUT", `${base}/contents/${settingsPath}`, {
-				message: title,
-				content: Buffer.from(text, "utf8").toString("base64"),
-				branch,
-				...(onBranch === null ? {} : { sha: onBranch.sha }),
-			}),
-			"settings file write",
-		);
-	}
-
-	const body = describe(settings, owner, current === null ? null : main);
-	let pull: Pull;
-	try {
-		pull = parsed(
-			pullAnswer,
-			await github.rest("POST", `${base}/pulls`, {
-				title,
-				head: branch,
-				base: main,
-				body,
-			}),
-			"pull request",
-		);
-	} catch (error) {
-		if (!(error instanceof GitHubError && error.status === 422)) throw error;
-		const raced = await openPull();
-		if (raced === null) {
-			const compared = await github
-				.rest(
-					"GET",
-					`${base}/compare/${[main, branch].map((ref) => ref.split("/").map(encodeURIComponent).join("/")).join("...")}`,
-				)
-				.then((answer) => compareAnswer.safeParse(answer))
-				.catch(() => null);
-			if (compared?.success === true && compared.data.ahead_by === 0) {
-				throw new BoardError(
-					`the branch ${branch} in ${owner}/${settingsRepo} is already part of ${main}, so GitHub opens no pull request from it. Delete that branch, then run open_settings_pr again.`,
-				);
-			}
-			throw error;
-		}
-		return {
-			created: false,
-			pull_request: raced,
-			branch,
-			message:
-				"a pull request for this proposal is already open, so no second one was opened",
-		};
-	}
+	const opened = await repository.open({
+		text,
+		title: `${current === null ? "Add" : "Replace"} the workbench-board settings`,
+		body: describe(settings, owner, current === null ? null : main),
+	});
+	if (!opened.created) return alreadyOpen(opened.pull_request);
 	return {
 		created: true,
 		replaces: current !== null,
-		pull_request: pullOf(pull),
+		pull_request: opened.pull_request,
 		branch,
 		message:
 			current === null

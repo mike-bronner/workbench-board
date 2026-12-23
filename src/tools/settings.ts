@@ -4,6 +4,7 @@ import { BoardError, fieldsOf, laneOf, same } from "../board/model.js";
 import { type BoardSurvey, listBoards, surveyBoard } from "../board/survey.js";
 import { githubFileReader } from "../github/file-reader.js";
 import { GitHubError } from "../github/http.js";
+import { openChoresPullRequest } from "../settings/chores-workflow.js";
 import {
 	loadSettingsFromGitHub,
 	SettingsError,
@@ -24,7 +25,7 @@ import { answer, safeMessage } from "./respond.js";
 import { loginInput, setupApi } from "./setup.js";
 
 const ciRefusal =
-	"list_boards, propose_settings and open_settings_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
+	"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
 
 const owner = login.describe(
 	`The board owner's GitHub login. Its settings go to <owner>/${settingsRepo}.`,
@@ -98,6 +99,23 @@ const openInput = z.object({
 	proposal: proposal.describe(
 		"The proposal the person accepted, as propose_settings returned it, edited or not.",
 	),
+	login: loginInput,
+});
+
+const choresInput = z.object({
+	owner,
+	ref: z
+		.string()
+		.optional()
+		.describe(
+			"Required. The version of workbench-board that the workflow runs: a release tag, such as v1.2.0, or a full 40-character commit SHA. The onboarding prompt names it. A branch, such as main, and a short SHA are refused.",
+		),
+	replace: z
+		.boolean()
+		.optional()
+		.describe(
+			"Pass true only when the person agreed to replace a different workflow file that the default branch already holds. False by default.",
+		),
 	login: loginInput,
 });
 
@@ -562,6 +580,18 @@ async function openSettingsPr(
 	return openSettingsPullRequest(github, input.owner, file, settings);
 }
 
+async function openChoresPr(
+	{ client }: ToolContext,
+	input: z.output<typeof choresInput>,
+) {
+	return openChoresPullRequest(
+		setupApi(client, input.login, ciRefusal),
+		input.owner,
+		input.ref,
+		input.replace === true,
+	);
+}
+
 export function registerSettingsTools(server: McpServer, context: ToolContext) {
 	server.registerTool(
 		"list_boards",
@@ -597,5 +627,20 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 			},
 		},
 		answer((input) => openSettingsPr(context, input)),
+	);
+	server.registerTool(
+		"open_chores_pr",
+		{
+			description:
+				"Open a pull request that adds the board chores workflow, .github/workflows/board-chores.yml, to the owner's .github repository. Builds the file from the owner's merged settings: the owner, the given workbench-board ref, the secret of the triage role's identity, and the Flare token only when the settings map a Flare project. Names the Actions secrets that must exist and warns that each run adds open issues to the boards. Never sets or reads a secret, never writes the default branch, never merges, and never creates the .github repository. A different workflow file already on the default branch is left alone and its differences are reported, unless replace is true. Running it again opens no second pull request. Acts as your gh login, so it does not run in CI.",
+			inputSchema: choresInput,
+			annotations: {
+				readOnlyHint: false,
+				openWorldHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+			},
+		},
+		answer((input) => openChoresPr(context, input)),
 	);
 }
