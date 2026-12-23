@@ -4,15 +4,32 @@ import type { Settings } from "./schema.js";
 
 export type IdentityKind = "apps" | "tokens";
 
-export interface ProposalInput {
-	owner: string;
-	ownerType: "organization" | "user";
+export interface ProposalBoard {
 	project: number;
 	columns: string[];
 	repos: string[];
+}
+
+type SettingsAppIdentity = Extract<
+	Settings["identities"][string],
+	{ mode: "app" }
+>;
+
+export interface KeptApp {
+	name: string;
+	identity: SettingsAppIdentity;
+}
+
+export type KeptApps = Partial<Record<"build" | "review", KeptApp>>;
+
+export interface ProposalInput {
+	owner: string;
+	ownerType: "organization" | "user";
+	boards: ProposalBoard[];
 	identities: IdentityKind;
 	buildAppId?: number;
 	reviewAppId?: number;
+	kept?: KeptApps;
 }
 
 const states = [
@@ -89,25 +106,54 @@ export function mapColumns(columns: string[]) {
 	};
 }
 
-export const appIdentity = (name: string, appId?: number) => ({
+export const appIdentity = (owner: string, name: string, appId?: number) => ({
 	mode: "app",
 	appId: appId ?? null,
 	privateKey: {
-		keychain: { service: "workbench-board", account: name },
+		keychain: {
+			service: "workbench-board",
+			account: `${owner.toLowerCase()}/${name}`,
+		},
 		env: `${name.toUpperCase().replace(/-/g, "_")}_KEY`,
 	},
 });
 
 const tokenIdentity = (env: string) => ({ mode: "token", env });
 
+export function keptApps(settings: Settings | null): KeptApps {
+	const kept: KeptApps = {};
+	if (settings === null) return kept;
+	for (const kind of ["build", "review"] as const) {
+		const role = Object.values(settings.roles).find(
+			(entry) => entry.kind === kind,
+		);
+		if (
+			role === undefined ||
+			!Object.hasOwn(settings.identities, role.identity)
+		)
+			continue;
+		const identity = settings.identities[role.identity];
+		if (identity?.mode === "app")
+			kept[kind] = { name: role.identity, identity };
+	}
+	return kept;
+}
+
 function identitiesFor(input: ProposalInput) {
 	if (input.identities === "apps") {
+		const { build, review } = input.kept ?? {};
+		const buildName = build?.name ?? "build-app";
+		const reviewName = review?.name ?? "review-app";
 		return {
-			build: "build-app",
-			review: "review-app",
+			build: buildName,
+			review: reviewName,
 			identities: {
-				"build-app": appIdentity("build-app", input.buildAppId),
-				"review-app": appIdentity("review-app", input.reviewAppId),
+				[buildName]:
+					build?.identity ??
+					appIdentity(input.owner, buildName, input.buildAppId),
+				[reviewName]:
+					review?.identity ??
+					appIdentity(input.owner, reviewName, input.reviewAppId),
 			},
 		};
 	}
@@ -122,21 +168,16 @@ function identitiesFor(input: ProposalInput) {
 }
 
 export function buildProposal(input: ProposalInput) {
-	const { statuses, added, unmapped } = mapColumns(input.columns);
 	const { build, review, identities } = identitiesFor(input);
 	return {
-		added,
-		unmapped,
 		proposal: {
-			boards: [
-				{
-					owner: input.owner,
-					ownerType: input.ownerType,
-					project: input.project,
-					repos: input.repos,
-					statuses,
-				},
-			],
+			boards: input.boards.map(({ project, columns, repos }) => ({
+				owner: input.owner,
+				ownerType: input.ownerType,
+				project,
+				repos,
+				statuses: mapColumns(columns).statuses,
+			})),
 			identities,
 			roles: {
 				lestrade: {
@@ -218,4 +259,164 @@ export async function checkProposal(
 		needed: placeholders.map((name) => `identities.${name}.appId`),
 		settings,
 	};
+}
+
+interface Comparable {
+	boards: {
+		owner: string;
+		project: number;
+		repos: string[];
+		statuses: Record<string, string>;
+		fields?: Record<string, string | undefined>;
+	}[];
+	identities: Record<string, unknown>;
+	roles: Record<string, Record<string, unknown>>;
+	claims: Record<string, unknown>;
+	flare: Record<string, string>;
+}
+
+function canonical(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonical).sort().join(",")}]`;
+	if (value !== null && typeof value === "object") {
+		return `{${Object.keys(value)
+			.sort()
+			.map(
+				(key) =>
+					`${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`,
+			)
+			.join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "undefined";
+}
+
+const alike = (first: unknown, second: unknown) =>
+	canonical(first) === canonical(second);
+
+const boardKey = (board: { owner: string; project: number }) =>
+	`${board.owner.toLowerCase()}#${board.project}`;
+
+const boardName = (board: { owner: string; project: number }) =>
+	`${board.owner}#${board.project}`;
+
+const quoted = (value: unknown) =>
+	value === undefined ? "nothing" : JSON.stringify(value);
+
+function rolePart(value: unknown): string {
+	if (!Array.isArray(value) || value.length === 0) return quoted(value);
+	return value
+		.map((item) =>
+			typeof item === "object" && item !== null
+				? `${(item as { from: string }).from} to ${(item as { to: string }).to}`
+				: String(item),
+		)
+		.join(", ");
+}
+
+const keysOf = (...records: (object | undefined)[]) =>
+	[...new Set(records.flatMap((record) => Object.keys(record ?? {})))].sort();
+
+function differingKeys(
+	existing: Record<string, unknown> | undefined,
+	proposed: Record<string, unknown> | undefined,
+) {
+	return keysOf(existing, proposed).filter(
+		(key) => !alike(existing?.[key], proposed?.[key]),
+	);
+}
+
+export function existingFileChanges(
+	existing: Comparable,
+	proposed: Comparable,
+	unplaced: string[] = [],
+): string[] {
+	const file = "the existing settings file";
+	const changes: string[] = [];
+	const proposedBoards = new Map(
+		proposed.boards.map((board) => [boardKey(board), board]),
+	);
+	const servedBy = (repository: string) =>
+		proposed.boards.find((board) =>
+			board.repos.some(
+				(entry) => entry.toLowerCase() === repository.toLowerCase(),
+			),
+		);
+	const pending = (repository: string) =>
+		unplaced.some((entry) => entry.toLowerCase() === repository.toLowerCase());
+
+	for (const board of existing.boards) {
+		const name = boardName(board);
+		const match = proposedBoards.get(boardKey(board));
+		if (match === undefined) {
+			changes.push(
+				`The existing settings file has the board ${name} serve ${board.repos.join(", ")}, and this proposal leaves the board out. To keep it, pass ${board.project} in projects with the other boards, or add the board to the proposal.`,
+			);
+			continue;
+		}
+		for (const repository of board.repos) {
+			if (pending(repository)) continue;
+			const other = servedBy(repository);
+			if (other === undefined) {
+				changes.push(
+					`This proposal no longer serves ${repository}, which the board ${name} serves in ${file}.`,
+				);
+			} else if (boardKey(other) !== boardKey(board)) {
+				changes.push(
+					`This proposal moves ${repository} from the board ${name} to the board ${boardName(other)}.`,
+				);
+			}
+		}
+		for (const state of differingKeys(board.statuses, match.statuses)) {
+			changes.push(
+				`The board ${name} maps ${state} to ${quoted(board.statuses[state])} in ${file} and to ${quoted(match.statuses[state])} in this proposal.`,
+			);
+		}
+		for (const field of differingKeys(board.fields, match.fields)) {
+			changes.push(
+				`The board ${name} names the field ${field} ${quoted(board.fields?.[field])} in ${file} and ${quoted(match.fields?.[field])} in this proposal.`,
+			);
+		}
+	}
+
+	for (const name of keysOf(existing.identities)) {
+		if (!Object.hasOwn(proposed.identities, name)) {
+			changes.push(`This proposal drops the identity ${name} of ${file}.`);
+		} else if (!alike(existing.identities[name], proposed.identities[name])) {
+			changes.push(`This proposal changes the identity ${name} of ${file}.`);
+		}
+	}
+
+	for (const name of keysOf(existing.roles, proposed.roles)) {
+		const before = Object.hasOwn(existing.roles, name)
+			? existing.roles[name]
+			: undefined;
+		const after = Object.hasOwn(proposed.roles, name)
+			? proposed.roles[name]
+			: undefined;
+		if (after === undefined) {
+			changes.push(`This proposal drops the role ${name} of ${file}.`);
+		} else if (before === undefined) {
+			changes.push(
+				`This proposal adds the role ${name}, which ${file} does not have.`,
+			);
+		} else {
+			for (const part of differingKeys(before, after)) {
+				changes.push(
+					`The role ${name} has the ${part} ${rolePart(before[part])} in ${file} and ${rolePart(after[part])} in this proposal.`,
+				);
+			}
+		}
+	}
+
+	for (const key of differingKeys(existing.claims, proposed.claims)) {
+		changes.push(
+			`The claims setting ${key} is ${quoted(existing.claims[key])} in ${file} and ${quoted(proposed.claims[key])} in this proposal.`,
+		);
+	}
+
+	for (const name of differingKeys(existing.flare, proposed.flare)) {
+		changes.push(
+			`The Flare map sends ${JSON.stringify(name)} to ${quoted(existing.flare[name])} in ${file} and to ${quoted(proposed.flare[name])} in this proposal.`,
+		);
+	}
+	return changes;
 }

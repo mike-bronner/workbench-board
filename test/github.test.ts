@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { stringify } from "yaml";
 import {
 	markBody,
 	postComment,
@@ -14,6 +15,7 @@ import { createGitHubClient } from "../src/github/client.js";
 import { githubFileReader } from "../src/github/file-reader.js";
 import { GitHubError } from "../src/github/http.js";
 import { loadSettingsFromGitHub, parseSettings } from "../src/settings/load.js";
+import { buildProposal } from "../src/settings/propose.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
@@ -1012,6 +1014,57 @@ claims:
 		expect(
 			jwtClaims(authOf(lookups[1]) ?? "", otherKeys.publicKey).signed,
 		).toBe(true);
+	});
+
+	it("signs each owner's calls with that owner's own key when one server serves two owners", async () => {
+		const proposed = (owner: string, buildAppId: number) =>
+			parseSettings(
+				stringify(
+					buildProposal({
+						owner,
+						ownerType: "organization",
+						boards: [{ project: 1, columns: [], repos: [`${owner}/api`] }],
+						identities: "apps",
+						buildAppId,
+						reviewAppId: buildAppId + 1,
+					}).proposal,
+				),
+			);
+		const { calls, runs } = fake({
+			commands: {
+				[keychainCommand("acme/build-app")]: pem,
+				[keychainCommand("globex/build-app")]: otherPem,
+			},
+			routes: appRoutes({ acme: 42, globex: 43 }),
+		});
+		const client = createGitHubClient();
+
+		for (const [owner, appId] of [
+			["acme", 1002],
+			["globex", 2002],
+		] as const) {
+			const github = await client.forRole(
+				proposed(owner, appId),
+				"watson",
+				owner,
+			);
+			await github.rest("GET", "/repos/acme/api");
+		}
+
+		expect(runs).toEqual([
+			keychainCommand("acme/build-app"),
+			keychainCommand("globex/build-app"),
+		]);
+		const lookup = (owner: string) =>
+			authOf(calls.find((call) => call.path === `/orgs/${owner}/installation`));
+		expect(jwtClaims(lookup("acme") ?? "")).toMatchObject({
+			signed: true,
+			claims: { iss: 1002 },
+		});
+		expect(
+			jwtClaims(lookup("globex") ?? "", otherKeys.publicKey),
+		).toMatchObject({ signed: true, claims: { iss: 2002 } });
+		expect(jwtClaims(lookup("globex") ?? "").signed).toBe(false);
 	});
 
 	it.each([

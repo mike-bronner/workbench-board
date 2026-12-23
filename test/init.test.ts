@@ -317,12 +317,12 @@ describe("init creates an App through the manifest flow", () => {
 		expect(installed.status).toBe(200);
 		expect(await result).toBe(0);
 
-		expect(keychain.get("workbench-board/build-app")).toBe(hex);
+		expect(keychain.get("workbench-board/acme/build-app")).toBe(hex);
 		const stored = runs.find((run) => run.args[0] === "-i");
 		expect(stored?.command).toBe("security");
 		expect(stored?.args).toEqual(["-i"]);
 		expect(stored?.input).toBe(
-			`add-generic-password -s workbench-board -a build-app -w ${hex}\n`,
+			`add-generic-password -s workbench-board -a acme/build-app -w ${hex}\n`,
 		);
 		const secrets = runs.filter((run) => run.args[0] === "secret");
 		expect(secrets.map((run) => run.args)).toEqual([
@@ -351,7 +351,7 @@ describe("init creates an App through the manifest flow", () => {
 		);
 		expect(printed()).toContain("Pass build_app_id 42 to propose_settings.");
 		expect(printed()).toContain(
-			'Stored the private key in the Keychain entry with service "workbench-board" and account "build-app".',
+			'Stored the private key in the Keychain entry with service "workbench-board" and account "acme/build-app".',
 		);
 		expect(printed()).toContain(
 			"Set the Actions secret BUILD_APP_KEY for the organization acme, for the repositories api, web.",
@@ -394,10 +394,33 @@ describe("init creates an App through the manifest flow", () => {
 		await get(`${page.origin}/installed?installation_id=77`);
 		expect(await result).toBe(0);
 
-		expect(keychain.get("workbench-board/review-app")).toBe(hex);
+		expect(keychain.get("workbench-board/acme/review-app")).toBe(hex);
 		expect(runs.some((run) => run.command === "gh")).toBe(false);
 		expect(printed()).toContain(
-			"No Actions secret was set. To set REVIEW_APP_KEY later without printing the key, run: security find-generic-password -s workbench-board -a review-app -w | gh secret set REVIEW_APP_KEY --repo <owner>/<repo>",
+			"No Actions secret was set. To set REVIEW_APP_KEY later without printing the key, run: security find-generic-password -s workbench-board -a acme/review-app -w | gh secret set REVIEW_APP_KEY --repo <owner>/<repo>",
+		);
+		expectNoKey(runs, calls);
+	});
+
+	it("stores the key in the organization's own entry when another organization's entry and the older shared entry exist", async () => {
+		const { runs, calls, opened, keychain } = fake({
+			keychain: {
+				"workbench-board/build-app": "0a0a",
+				"workbench-board/globex/build-app": "0b0b",
+			},
+		});
+		const result = init(["build", "--org", "AcMe"]);
+
+		const page = await create(opened);
+		await openedAt(opened, 2);
+		await get(`${page.origin}/installed?installation_id=77`);
+		expect(await result).toBe(0);
+
+		expect(keychain.get("workbench-board/acme/build-app")).toBe(hex);
+		expect(keychain.get("workbench-board/build-app")).toBe("0a0a");
+		expect(keychain.get("workbench-board/globex/build-app")).toBe("0b0b");
+		expect(printed()).toContain(
+			"No Actions secret was set. To set BUILD_APP_KEY later without printing the key, run: security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo <owner>/<repo>",
 		);
 		expectNoKey(runs, calls);
 	});
@@ -620,19 +643,48 @@ describe("init refuses before it creates anything", () => {
 		expect(calls).toEqual([]);
 	});
 
+	it.each([
+		["a space", "ac me"],
+		["a newline", "acme\nadd-generic-password"],
+		["a trailing newline", "acme\n"],
+		["a semicolon", "acme;id"],
+		["command substitution", "$(id)"],
+		["backticks", "`id`"],
+		["a slash", "acme/build-app"],
+	])(
+		"refuses an organization name with %s before any Keychain call or page",
+		async (_, org) => {
+			const { runs, calls, opened } = fake();
+
+			expect(await init(["build", "--org", org])).toBe(1);
+			expect(printed()).toMatch(
+				/^workbench-board init: name the organization with --org\. Usage: /,
+			);
+			expect(runs).toEqual([]);
+			expect(calls).toEqual([]);
+			expect(opened).toEqual([]);
+		},
+	);
+
 	it("refuses when the Keychain already holds the App's entry", async () => {
 		const { runs, opened } = fake({
-			keychain: { "workbench-board/build-app": "00ff" },
+			keychain: { "workbench-board/acme/build-app": "00ff" },
 		});
 
 		expect(await init(["build", "--org", "acme"])).toBe(1);
 		expect(printed()).toContain(
-			'the Keychain already holds an entry with service "workbench-board" and account "build-app"',
+			'the Keychain already holds an entry with service "workbench-board" and account "acme/build-app". Keep using its App, or delete the entry with security delete-generic-password -s workbench-board -a acme/build-app and run init again',
 		);
 		expect(printed()).not.toContain("00ff");
 		expect(opened).toEqual([]);
 		expect(runs.map((run) => run.args)).toEqual([
-			["find-generic-password", "-s", "workbench-board", "-a", "build-app"],
+			[
+				"find-generic-password",
+				"-s",
+				"workbench-board",
+				"-a",
+				"acme/build-app",
+			],
 		]);
 	});
 
@@ -707,9 +759,10 @@ describe("init after GitHub answers", () => {
 		[
 			"the stored value does not read back",
 			{
-				"security find-generic-password -s workbench-board -a build-app -w": {
-					code: 44,
-				},
+				"security find-generic-password -s workbench-board -a acme/build-app -w":
+					{
+						code: 44,
+					},
 			},
 		],
 	])("stops when %s", async (_, fail) => {
@@ -719,7 +772,7 @@ describe("init after GitHub answers", () => {
 
 		expect(await result).toBe(1);
 		expect(printed()).toContain(
-			'the private key could not be stored in the Keychain entry with service "workbench-board" and account "build-app". Delete the App acme-workbench-build in the App settings of acme, and run init again.',
+			'the private key could not be stored in the Keychain entry with service "workbench-board" and account "acme/build-app". Delete the App acme-workbench-build in the App settings of acme, and run init again.',
 		);
 		expect(runs.some((run) => run.args[0] === "secret")).toBe(false);
 		expect(opened).toHaveLength(1);
@@ -743,7 +796,7 @@ describe("init after GitHub answers", () => {
 
 		expect(await result).toBe(1);
 		expect(printed()).toContain(
-			"The Actions secret BUILD_APP_KEY could not be set for the repository acme/api. To set it later without printing the key, run: security find-generic-password -s workbench-board -a build-app -w | gh secret set BUILD_APP_KEY --repo acme/api",
+			"The Actions secret BUILD_APP_KEY could not be set for the repository acme/api. To set it later without printing the key, run: security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo acme/api",
 		);
 		expect(printed()).toContain(
 			"Set the Actions secret BUILD_APP_KEY for the repository acme/web.",

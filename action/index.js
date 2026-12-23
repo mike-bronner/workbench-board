@@ -12994,21 +12994,37 @@ function createBoardRegistry(client, settingsRefs) {
 		env: settingsTokenVariable
 	}));
 	const loaded = /* @__PURE__ */ new Map();
+	const missing = /* @__PURE__ */ new Map();
 	const refs = Promise.resolve().then(() => settingsRefs ?? namedRefs());
 	refs.catch(() => {});
-	const load = (owner) => remember(loaded, owner.toLowerCase(), async () => {
-		const ref = (await refs).get(owner.toLowerCase());
-		const source = settingsSource(owner, ref);
-		try {
-			return {
-				settings: await loadSettingsFromGitHub(owner, reader, ref),
-				source
-			};
-		} catch (error) {
-			if (ref === void 0 || error instanceof SettingsError) throw error;
-			throw new GitHubError(`${source}: ${safeMessage(error)}`, error instanceof GitHubError ? error.status : void 0);
-		}
-	});
+	const load = (owner) => {
+		const key = owner.toLowerCase();
+		const made = remember(loaded, key, async () => {
+			const ref = (await refs).get(key);
+			const source = settingsSource(owner, ref);
+			try {
+				return {
+					settings: await loadSettingsFromGitHub(owner, reader, ref),
+					source
+				};
+			} catch (error) {
+				if (ref === void 0 || error instanceof SettingsError) throw error;
+				throw new GitHubError(`${source}: ${safeMessage(error)}`, error instanceof GitHubError ? error.status : void 0);
+			}
+		});
+		made.then(({ settings }) => {
+			if (loaded.get(key) !== made) return;
+			if (settings !== null) {
+				missing.delete(key);
+				return;
+			}
+			missing.set(key, Date.now());
+			loaded.delete(key);
+		}, () => {
+			if (missing.has(key)) missing.set(key, Date.now());
+		});
+		return made;
+	};
 	const named = Promise.resolve().then(() => {
 		const owners = namedOwners();
 		for (const owner of owners) load(owner);
@@ -13027,10 +13043,21 @@ function createBoardRegistry(client, settingsRefs) {
 		},
 		async loadedBoards() {
 			const required = new Set((await named).map((owner) => owner.toLowerCase()));
-			const owners = [.../* @__PURE__ */ new Set([...required, ...loaded.keys()])];
+			const now = Date.now();
+			const due = new Set([...missing].filter(([owner, at]) => !loaded.has(owner) && now - at >= 6e4).sort(([, first], [, second]) => first - second).slice(0, 5).map(([owner]) => owner));
+			const resting = (owner) => missing.has(owner) && !loaded.has(owner) && !due.has(owner);
+			const known = [.../* @__PURE__ */ new Set([
+				...required,
+				...loaded.keys(),
+				...due
+			])];
+			const owners = known.filter((owner) => !resting(owner));
+			const failures = known.filter((owner) => resting(owner) && required.has(owner)).map((owner) => ({
+				owner,
+				error: new SettingsError(settingsSource(owner), ["the file does not exist"])
+			}));
 			const results = await Promise.allSettled(owners.map(load));
 			const boards = [];
-			const failures = [];
 			results.forEach((result, index) => {
 				const owner = owners[index] ?? "";
 				if (result.status === "rejected") failures.push({

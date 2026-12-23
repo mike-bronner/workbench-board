@@ -25,6 +25,7 @@ const tools = [
 	"create_issue",
 	"describe_board",
 	"get_item",
+	"list_boards",
 	"list_items",
 	"move_item",
 	"next_items",

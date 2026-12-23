@@ -254,6 +254,7 @@ async function createApp(
 	targets: SecretTarget[],
 ): Promise<number> {
 	const { keychain, env: variable } = appIdentity(
+		settings.org,
 		`${settings.kind}-app`,
 	).privateKey;
 	const { service, account } = keychain;
@@ -314,8 +315,8 @@ async function runInit(args: string[]): Promise<number> {
 		);
 	}
 	const settings = options(args);
-	const { service, account } = appIdentity(`${settings.kind}-app`).privateKey
-		.keychain;
+	const { service, account } = appIdentity(settings.org, `${settings.kind}-app`)
+		.privateKey.keychain;
 	if (await keychainHas(service, account)) {
 		throw new InitError(
 			`the Keychain already holds an entry with service "${service}" and account "${account}". Keep using its App, or delete the entry with security delete-generic-password -s ${service} -a ${account} and run init again`,
