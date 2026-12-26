@@ -14,6 +14,9 @@ inputs:
   settings-ref:
     description: A branch, tag or commit of the owner's .github repository to read the settings from, to verify them before they are merged. The default branch by default.
     required: false
+  repository:
+    description: One repository, as owner/name, to limit the board chore to, such as the repository whose new issue started the run. Set chores to board with it. Every repository the settings serve by default.
+    required: false
 runs:
   using: node24
   main: action/index.js
