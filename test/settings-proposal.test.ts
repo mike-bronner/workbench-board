@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse, stringify } from "yaml";
 import { createServer } from "../src/server.js";
 import { parseSettings } from "../src/settings/load.js";
-import { mapColumns } from "../src/settings/propose.js";
+import { mapColumns, mapFields } from "../src/settings/propose.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
@@ -97,7 +97,7 @@ function fake(
 		const route =
 			operation === undefined
 				? options.rest?.[`${call.method} ${call.path}`]
-				: options.graphql?.[operation];
+				: { SurveyFields: fieldsRoute([]), ...options.graphql }[operation];
 		const reply =
 			route === undefined
 				? { status: 404, body: { message: "Not Found" } }
@@ -184,6 +184,37 @@ function surveyRoute(
 	};
 }
 
+interface FieldPage {
+	fields: ({ name: string; dataType: string } | object | null)[];
+	next?: string;
+}
+
+function fieldsRoute(pages: FieldPage[]): Route {
+	return (entry) => {
+		const index =
+			entry.variables?.after === null ? 0 : Number(entry.variables?.after);
+		const page = pages[index] ?? { fields: [] };
+		return {
+			status: 200,
+			body: {
+				data: {
+					repositoryOwner: {
+						projectV2: {
+							fields: {
+								pageInfo: {
+									hasNextPage: page.next !== undefined,
+									endCursor: page.next ?? null,
+								},
+								nodes: page.fields,
+							},
+						},
+					},
+				},
+			},
+		};
+	};
+}
+
 const orgColumns = [
 	"Inbox",
 	"Ready",
@@ -261,7 +292,9 @@ describe("propose_settings", () => {
 				},
 			},
 		]);
-		for (const entry of calls.filter((sent) => sent.operation !== undefined)) {
+		for (const entry of calls.filter(
+			(sent) => sent.operation === "SurveyBoard",
+		)) {
 			expect(entry.query).toContain("items(first: 100, after: $after)");
 		}
 		expect(
@@ -932,6 +965,7 @@ describe("propose_settings", () => {
 		expect(calls.map((entry) => entry.auth)).toEqual([
 			otherAdminToken,
 			otherAdminToken,
+			otherAdminToken,
 		]);
 	});
 });
@@ -1098,7 +1132,6 @@ describe("propose_settings for an owner that already has a settings file", () =>
 			'The board acme#4 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
 			'The board acme#4 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
 			'The board acme#4 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
-			'The board acme#4 names the field priority "WSJF" in the existing settings file and nothing in this proposal.',
 			"The existing settings file has the board acme#7 serve acme/docs, and this proposal leaves the board out. To keep it, pass 7 in projects with the other boards, or add the board to the proposal.",
 			"The role holmes has the transitions review to done, review to development in the existing settings file and review to approved, review to development, review to escalated in this proposal.",
 			"The role lestrade has the transitions triage to backlog in the existing settings file and triage to backlog, triage to escalated in this proposal.",
@@ -1108,7 +1141,14 @@ describe("propose_settings for an owner that already has a settings file", () =>
 			"The claims setting staleAfterMinutes is 60 in the existing settings file and 240 in this proposal.",
 			'The Flare map sends "api" to "acme/api" in the existing settings file and to nothing in this proposal.',
 		]);
-		expect(answer.notes).toContain(keptNote);
+		expect(answer.proposal.boards[0].fields).toEqual({ priority: "WSJF" });
+		expect(answer.notes).toEqual(
+			expect.arrayContaining([
+				"The board's fields map was kept from the existing settings file of acme, so scoring goes on with the same fields.",
+				"The App identities build-app, review-app were kept from the existing settings file of acme, with their App ids, Keychain entries and environment names. Apart from the fields maps that the board notes name, nothing else was taken from that file.",
+			]),
+		);
+		expect(answer.notes).not.toContain(keptNote);
 	});
 
 	it("names what a proposal with token identities drops or changes in the merged file", async () => {
@@ -1129,7 +1169,6 @@ describe("propose_settings for an owner that already has a settings file", () =>
 			'The board acme#4 maps development to "In progress" in the existing settings file and to "In Progress" in this proposal.',
 			'The board acme#4 maps escalated to nothing in the existing settings file and to "Blocked" in this proposal.',
 			'The board acme#4 maps ready to nothing in the existing settings file and to "Ready" in this proposal.',
-			'The board acme#4 names the field priority "WSJF" in the existing settings file and nothing in this proposal.',
 			"The existing settings file has the board acme#7 serve acme/docs, and this proposal leaves the board out. To keep it, pass 7 in projects with the other boards, or add the board to the proposal.",
 			"This proposal drops the identity build-app of the existing settings file.",
 			"This proposal drops the identity review-app of the existing settings file.",
@@ -2781,7 +2820,7 @@ describe("settings tools in CI", () => {
 
 				expect(result.isError).toBe(true);
 				expect(result.text).toBe(
-					"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
+					"list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
 				);
 				expect(calls).toEqual([]);
 				expect(commands).toEqual([]);
@@ -2872,3 +2911,645 @@ describe("mapColumns", () => {
 		});
 	});
 });
+
+const singleSelect = (name: string) => ({ name, dataType: "SINGLE_SELECT" });
+const numberField = (name: string) => ({ name, dataType: "NUMBER" });
+
+const liveFields = [
+	singleSelect("Status"),
+	{ name: "Title", dataType: "TITLE" },
+	singleSelect("Business Value"),
+	singleSelect("Time Sensitive"),
+	singleSelect("Risk Reduction"),
+	singleSelect("Size"),
+	numberField("Priority"),
+	numberField("Estimate"),
+	{ name: "Claimed by", dataType: "TEXT" },
+];
+
+const liveMap = {
+	business_value: "Business Value",
+	time_criticality: "Time Sensitive",
+	risk_reduction: "Risk Reduction",
+	job_size: "Size",
+};
+
+function fieldBoard(fields: FieldPage[] | Record<number, FieldPage[]>) {
+	return fake({
+		graphql: {
+			SurveyBoard: boardsRoute({
+				4: [{ repos: ["acme/api"] }],
+				7: [{ repos: ["acme/docs"] }],
+			}),
+			SurveyFields: Array.isArray(fields)
+				? fieldsRoute(fields)
+				: (entry) =>
+						fieldsRoute(
+							(fields as Record<number, FieldPage[]>)[
+								Number(entry.variables?.number)
+							] ?? [{ fields: [] }],
+						)(entry),
+		},
+	});
+}
+
+const keptMapNote =
+	"The board's fields map was kept from the existing settings file of acme, so scoring goes on with the same fields.";
+
+const unreadNote =
+	"The board has more fields than were read, so a scoring field may be missing from its fields map, and two fields that fit one logical field may not be reported. Check the board's fields, and edit the board's fields map in the proposal.";
+
+const fieldNotesIn = (answer: { notes: string[] }) =>
+	answer.notes.filter((note) => /field/i.test(note));
+
+async function proposeFor(fields: FieldPage["fields"]) {
+	fieldBoard([{ fields }]);
+	const result = await call("propose_settings", {
+		owner: "acme",
+		project: 4,
+		identities: "tokens",
+	});
+	expect(result.isError).toBe(false);
+	return result.json();
+}
+
+describe("propose_settings fields map", () => {
+	it("maps the live board's four scoring fields, leaves the default Priority out, and the loader accepts the file", async () => {
+		const { calls } = fieldBoard([{ fields: [...liveFields, null, {}] }]);
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			project: 4,
+			...appIds,
+		});
+
+		expect(result.isError).toBe(false);
+		const answer = result.json();
+		expect(answer.proposal.boards[0].fields).toEqual(liveMap);
+		expect(parseSettings(answer.file).boards[0]?.fields).toEqual(liveMap);
+		expect(answer.fields).toEqual({
+			"acme#4": { ...liveMap, priority: "Priority" },
+		});
+		expect(answer.all_fields_read).toBe(true);
+		expect(answer.notes.filter((note: string) => /field/i.test(note))).toEqual(
+			[],
+		);
+		const reads = calls.filter((entry) => entry.operation === "SurveyFields");
+		expect(reads.map(({ variables, auth }) => ({ variables, auth }))).toEqual([
+			{
+				variables: { owner: "acme", number: 4, after: null },
+				auth: adminToken,
+			},
+		]);
+		expect(reads[0]?.query).toContain("fields(first: 100, after: $after)");
+	});
+
+	it("names a priority field that is not called Priority", async () => {
+		const answer = await proposeFor([
+			numberField("WSJF"),
+			singleSelect("Size"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({
+			priority: "WSJF",
+			job_size: "Size",
+		});
+		expect(answer.fields).toEqual({
+			"acme#4": { priority: "WSJF", job_size: "Size" },
+		});
+	});
+
+	it("gives each chosen board its own fields map", async () => {
+		fieldBoard({
+			4: [{ fields: liveFields }],
+			7: [{ fields: [singleSelect("Effort"), numberField("WSJF Score")] }],
+		});
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [4, 7],
+				identities: "tokens",
+			})
+		).json();
+
+		expect(
+			answer.proposal.boards.map(
+				(board: { project: number; fields?: object }) => [
+					board.project,
+					board.fields,
+				],
+			),
+		).toEqual([
+			[4, liveMap],
+			[7, { priority: "WSJF Score", job_size: "Effort" }],
+		]);
+		expect(parseSettings(answer.file).boards).toHaveLength(2);
+		expect(answer.boards[1].notes).toContain(
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		);
+	});
+
+	it("says when two fields fit one logical field, and maps neither", async () => {
+		const answer = await proposeFor([
+			singleSelect("Size"),
+			singleSelect("Job size"),
+			singleSelect("Business Value"),
+			numberField("Priority"),
+			numberField("WSJF"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({
+			business_value: "Business Value",
+		});
+		expect(answer.notes).toEqual(
+			expect.arrayContaining([
+				'The fields "Size", "Job size" could each be job_size, so nothing is mapped for job_size. Name the one that scoring writes as job_size in the board\'s fields map in the proposal.',
+				'The fields "Priority", "WSJF" could each be priority, so nothing is mapped for priority. Name the one that scoring writes as priority in the board\'s fields map in the proposal. When the fields map leaves priority out, the number field named Priority is used.',
+			]),
+		);
+	});
+
+	it("names the other logical fields when the only candidates are ambiguous", async () => {
+		const answer = await proposeFor([
+			singleSelect("Size"),
+			singleSelect("Job size"),
+		]);
+
+		expect(answer.proposal.boards[0]).not.toHaveProperty("fields");
+		expect(fieldNotesIn(answer)).toEqual([
+			'The fields "Size", "Job size" could each be job_size, so nothing is mapped for job_size. Name the one that scoring writes as job_size in the board\'s fields map in the proposal.',
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("names the other logical fields when the only candidate has the wrong type", async () => {
+		const answer = await proposeFor([numberField("Size")]);
+
+		expect(answer.proposal.boards[0]).not.toHaveProperty("fields");
+		expect(fieldNotesIn(answer)).toEqual([
+			'The field "Size" could be job_size, but it is NUMBER, and scoring writes job_size as a single select, so it is not mapped.',
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("maps no field of a type that scoring cannot write, and says why", async () => {
+		const answer = await proposeFor([
+			numberField("Size"),
+			{ name: "Business Value", dataType: "TEXT" },
+			singleSelect("Priority"),
+			singleSelect("Risk Reduction"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({
+			risk_reduction: "Risk Reduction",
+		});
+		expect(fieldNotesIn(answer)).toEqual([
+			'The field "Priority" could be priority, but it is SINGLE_SELECT, and scoring writes priority as a number, so it is not mapped. Rename the field "Priority" on the board, or name another number field as priority in the board\'s fields map in the proposal, because setup_board cannot add the number field Priority beside it.',
+			'The field "Business Value" could be business_value, but it is TEXT, and scoring writes business_value as a single select, so it is not mapped.',
+			'The field "Size" could be job_size, but it is NUMBER, and scoring writes job_size as a single select, so it is not mapped.',
+			"The board has no field for time_criticality, so scoring skips it.",
+		]);
+	});
+
+	it("names the other number fields beside the advice to rename a single select named Priority", async () => {
+		const answer = await proposeFor([
+			singleSelect("Priority"),
+			numberField("Rank"),
+			singleSelect("Size"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({ job_size: "Size" });
+		expect(fieldNotesIn(answer)).toEqual([
+			'The field "Priority" could be priority, but it is SINGLE_SELECT, and scoring writes priority as a number, so it is not mapped. Rename the field "Priority" on the board, or name another number field as priority in the board\'s fields map in the proposal, because setup_board cannot add the number field Priority beside it.',
+			'No number field was recognised as priority. If one of the number fields "Rank" holds it, name it as priority in the board\'s fields map in the proposal.',
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("names a field of the wrong type that another field was used over", async () => {
+		const answer = await proposeFor([
+			numberField("Size"),
+			singleSelect("Effort"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({ job_size: "Effort" });
+		expect(answer.notes).toContain(
+			'The field "Size" could be job_size, but it is NUMBER, and scoring writes job_size as a single select, so it is not mapped. "Effort" is used as job_size instead.',
+		);
+	});
+
+	it("names the number fields that may hold priority when none is recognised", async () => {
+		const answer = await proposeFor([
+			singleSelect("Size"),
+			numberField("Rank"),
+			numberField("Estimate"),
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({ job_size: "Size" });
+		expect(fieldNotesIn(answer)).toEqual([
+			'No number field was recognised as priority. If one of the number fields "Rank" holds it, name it as priority in the board\'s fields map in the proposal. Otherwise setup_board adds a number field named Priority.',
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("says nothing about priority when the board has no number field", async () => {
+		const answer = await proposeFor([singleSelect("Size")]);
+
+		expect(fieldNotesIn(answer)).toEqual([
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("names only single-select fields as candidates for the four inputs", async () => {
+		const answer = await proposeFor([
+			singleSelect("Status"),
+			singleSelect("Business Value"),
+			singleSelect("Impact"),
+			singleSelect("Team"),
+			numberField("Rank"),
+			{ name: "Notes", dataType: "TEXT" },
+		]);
+
+		expect(answer.proposal.boards[0].fields).toEqual({
+			business_value: "Business Value",
+		});
+		expect(fieldNotesIn(answer)).toEqual([
+			'No number field was recognised as priority. If one of the number fields "Rank" holds it, name it as priority in the board\'s fields map in the proposal. Otherwise setup_board adds a number field named Priority.',
+			'No field was recognised as time_criticality, risk_reduction and job_size. If one of the single-select fields "Impact", "Team" holds one of them, name it in the board\'s fields map in the proposal. Otherwise scoring skips them.',
+		]);
+	});
+
+	it("gives a board with no scoring field no fields map", async () => {
+		const answer = await proposeFor([
+			singleSelect("Status"),
+			{ name: "Title", dataType: "TITLE" },
+			numberField("Estimate"),
+		]);
+
+		expect(answer.proposal.boards[0]).not.toHaveProperty("fields");
+		expect(answer.fields).toEqual({ "acme#4": { priority: "Priority" } });
+		expect(fieldNotesIn(answer)).toEqual([
+			"The board has no scoring field that was recognised, so the board gets no fields map, and triage skips scoring there.",
+		]);
+	});
+
+	it("gives a board whose only scoring field is Priority no fields map, and no warning about it", async () => {
+		const answer = await proposeFor([
+			singleSelect("Status"),
+			numberField("Priority"),
+		]);
+
+		expect(answer.proposal.boards[0]).not.toHaveProperty("fields");
+		expect(fieldNotesIn(answer)).toEqual([
+			"The board has no field for business_value, time_criticality, risk_reduction and job_size, so scoring skips them.",
+		]);
+	});
+
+	it("reads every page of the board's fields", async () => {
+		const { calls } = fieldBoard([
+			{ fields: [singleSelect("Business Value")], next: "1" },
+			{ fields: [singleSelect("Size")] },
+		]);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.proposal.boards[0].fields).toEqual({
+			business_value: "Business Value",
+			job_size: "Size",
+		});
+		expect(answer.all_fields_read).toBe(true);
+		expect(
+			calls
+				.filter((entry) => entry.operation === "SurveyFields")
+				.map((entry) => entry.variables?.after),
+		).toEqual([null, "1"]);
+	});
+
+	it("says when the board has more fields than were read", async () => {
+		const pages = Array.from({ length: 11 }, (_, index) => ({
+			fields: index === 0 ? [singleSelect("Size")] : [],
+			next: String(index + 1),
+		}));
+		const { calls } = fieldBoard(pages);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(
+			calls.filter((entry) => entry.operation === "SurveyFields"),
+		).toHaveLength(10);
+		expect(answer.all_fields_read).toBe(false);
+		expect(answer.proposal.boards[0].fields).toEqual({ job_size: "Size" });
+		expect(answer.notes).toContain(unreadNote);
+	});
+
+	it("stops when a fields page says there is more but gives no cursor", async () => {
+		const { calls } = fake({
+			graphql: {
+				SurveyBoard: surveyRoute("Organization", orgColumns, [
+					{ repos: ["acme/api"] },
+				]),
+				SurveyFields: {
+					status: 200,
+					body: {
+						data: {
+							repositoryOwner: {
+								projectV2: {
+									fields: {
+										pageInfo: { hasNextPage: true, endCursor: null },
+										nodes: [singleSelect("Size")],
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		});
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(
+			calls.filter((entry) => entry.operation === "SurveyFields"),
+		).toHaveLength(1);
+		expect(answer.all_fields_read).toBe(false);
+		expect(answer.notes).toContain(unreadNote);
+	});
+
+	it("refuses when the board's fields cannot be found", async () => {
+		fake({
+			graphql: {
+				SurveyBoard: surveyRoute("Organization", orgColumns, [
+					{ repos: ["acme/api"] },
+				]),
+				SurveyFields: {
+					status: 200,
+					body: { data: { repositoryOwner: { projectV2: null } } },
+				},
+			},
+		});
+
+		const result = await call("propose_settings", {
+			owner: "acme",
+			project: 4,
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.text).toContain("GitHub finds no project acme#4");
+	});
+});
+
+describe("propose_settings fields map with an existing settings file", () => {
+	const settingsPath = "/repos/acme/.github/contents/.workbench-board.yml";
+
+	function withFile(
+		file: object,
+		fields: FieldPage["fields"],
+		options: {
+			pages?: FieldPage[];
+			boards?: Record<number, Page[]>;
+		} = {},
+	) {
+		return fake({
+			graphql: {
+				SurveyBoard: boardsRoute(
+					options.boards ?? {
+						4: [{ repos: ["acme/api"] }],
+						7: [{ repos: ["acme/docs"] }],
+					},
+				),
+				SurveyFields: fieldsRoute(options.pages ?? [{ fields }]),
+			},
+			rest: {
+				[`GET ${settingsPath}`]: {
+					status: 200,
+					body: {
+						type: "file",
+						encoding: "base64",
+						content: Buffer.from(stringify(file)).toString("base64"),
+					},
+				},
+			},
+		});
+	}
+
+	const kept = { priority: "WSJF", job_size: "Effort" };
+
+	it("keeps the board's existing fields map as it is, even when the board's fields read differently", async () => {
+		withFile(
+			{ ...accepted, boards: [{ ...acceptedBoard, fields: kept }] },
+			liveFields,
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.proposal.boards[0].fields).toEqual(kept);
+		expect(parseSettings(answer.file).boards[0]?.fields).toEqual(kept);
+		expect(
+			(answer.existing_file_changes ?? []).filter((change: string) =>
+				change.includes("names the field"),
+			),
+		).toEqual([]);
+		expect(fieldNotesIn(answer)).toEqual([
+			keptMapNote,
+			'The kept fields map leaves out business_value ("Business Value"), time_criticality ("Time Sensitive") and risk_reduction ("Risk Reduction"), which the board has. It names "WSJF", "Effort", which the board does not have. The map stays as it is. To change it, edit the board\'s fields map in the proposal.',
+		]);
+	});
+
+	it("says nothing more about a kept map that matches the board", async () => {
+		withFile(
+			{ ...accepted, boards: [{ ...acceptedBoard, fields: liveMap }] },
+			liveFields,
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.proposal.boards[0].fields).toEqual(liveMap);
+		expect(fieldNotesIn(answer)).toEqual([keptMapNote]);
+	});
+
+	it("names a kept map's field that the board does not have, when nothing is left out", async () => {
+		withFile(
+			{
+				...accepted,
+				boards: [{ ...acceptedBoard, fields: { job_size: "Effort" } }],
+			},
+			[numberField("Priority")],
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(fieldNotesIn(answer)).toEqual([
+			keptMapNote,
+			'The kept fields map names "Effort", which the board does not have. The map stays as it is. To change it, edit the board\'s fields map in the proposal.',
+		]);
+	});
+
+	it("keeps the map and says so when the board's fields were not all read", async () => {
+		withFile(
+			{ ...accepted, boards: [{ ...acceptedBoard, fields: kept }] },
+			[],
+			{
+				pages: Array.from({ length: 11 }, (_, index) => ({
+					fields: index === 0 ? [singleSelect("Business Value")] : [],
+					next: String(index + 1),
+				})),
+			},
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.all_fields_read).toBe(false);
+		expect(answer.proposal.boards[0].fields).toEqual(kept);
+		expect(fieldNotesIn(answer)).toEqual([
+			unreadNote,
+			keptMapNote,
+			'The kept fields map leaves out business_value ("Business Value"), which the board has. The map stays as it is. To change it, edit the board\'s fields map in the proposal.',
+		]);
+	});
+
+	it("gives field notes for the answer that waits for a shared repository's board", async () => {
+		withFile(
+			{
+				...accepted,
+				boards: [{ ...acceptedBoard, repos: ["acme/api"], fields: liveMap }],
+			},
+			[singleSelect("Size"), singleSelect("Job size")],
+			{
+				boards: {
+					4: [{ repos: ["acme/api"] }],
+					7: [{ repos: ["acme/api", "acme/docs"] }],
+				},
+			},
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				projects: [4, 7],
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.proposal).toBeNull();
+		expect(answer.inputs_needed).toEqual(["repo_boards.acme/api"]);
+		expect(fieldNotesIn(answer.boards[0])).toEqual([
+			keptMapNote,
+			'The kept fields map names "Business Value", "Time Sensitive", "Risk Reduction", which the board does not have. The map stays as it is. To change it, edit the board\'s fields map once the proposal is offered.',
+		]);
+		expect(fieldNotesIn(answer.boards[1])).toEqual([
+			'The fields "Size", "Job size" could each be job_size, so nothing is mapped for job_size. Name the one that scoring writes as job_size in the board\'s fields map once the proposal is offered.',
+			"The board has no field for business_value, time_criticality and risk_reduction, so scoring skips them.",
+		]);
+	});
+
+	it("reads the board's fields when the existing file maps fields only for another board", async () => {
+		withFile(
+			{
+				...accepted,
+				boards: [
+					{ ...acceptedBoard, repos: ["acme/api"] },
+					{ ...acceptedBoard, project: 7, repos: ["acme/docs"], fields: kept },
+				],
+			},
+			liveFields,
+		);
+
+		const answer = (
+			await call("propose_settings", {
+				owner: "acme",
+				project: 4,
+				identities: "tokens",
+			})
+		).json();
+
+		expect(answer.proposal.boards[0].fields).toEqual(liveMap);
+		expect(answer.notes).not.toContain(
+			"The board's fields map was kept from the existing settings file of acme, so scoring goes on with the same fields.",
+		);
+		expect(answer.existing_file_changes).toEqual(
+			expect.arrayContaining([
+				'The board acme#4 names the field job_size nothing in the existing settings file and "Size" in this proposal.',
+			]),
+		);
+	});
+});
+
+describe("mapFields", () => {
+	it.each([
+		["Business value", "business_value"],
+		["time-sensitive", "time_criticality"],
+		["Time Criticality", "time_criticality"],
+		["Urgency", "time_criticality"],
+		["RR/OE", "risk_reduction"],
+		["Risk Reduction & Opportunity Enablement", "risk_reduction"],
+		["Job Size", "job_size"],
+		["effort", "job_size"],
+	])("recognises %s as %s", (name, logical) => {
+		expect(mapFields([singleSelectField(name)]).fields).toEqual({
+			[logical]: name,
+		});
+	});
+
+	it("maps a number field named in another case than Priority, because only the exact name is the default", () => {
+		expect(mapFields([{ name: "PRIORITY", type: "NUMBER" }]).fields).toEqual({
+			priority: "PRIORITY",
+		});
+	});
+
+	it("never takes Estimate as the job size", () => {
+		const mapped = mapFields([
+			{ name: "Estimate", type: "NUMBER" },
+			singleSelectField("Estimate points"),
+		]);
+
+		expect(mapped.fields).toBeUndefined();
+		expect(mapped.unrecognised).toContain("job_size");
+	});
+});
+
+function singleSelectField(name: string) {
+	return { name, type: "SINGLE_SELECT" };
+}

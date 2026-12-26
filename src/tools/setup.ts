@@ -19,6 +19,7 @@ import type { GitHubApi, GitHubClient } from "../github/client.js";
 import { CredentialError } from "../github/credentials.js";
 import { isCI } from "../github/runtime.js";
 import { login } from "../settings/schema.js";
+import { loginDifferences, teamDifferences } from "../settings/team.js";
 import { owner, selectBoards, type ToolContext } from "./read.js";
 import { answer, safeMessage } from "./respond.js";
 
@@ -114,38 +115,70 @@ async function appReport(client: GitHubClient, board: Board, role: string) {
 async function roleReport(client: GitHubClient, board: Board, role: string) {
 	const app = await appReport(client, board, role);
 	let github: GitHubApi;
+	let login: string;
 	try {
 		github = await client.forRole(board.settings, role, board.owner);
-		await github.login();
+		login = await github.login();
 	} catch {
 		return {
-			name: role,
-			identity: null,
-			resolves: false,
-			reads_board: null,
-			...app,
-			error: `the identity of ${role} is not available`,
+			login: null,
+			report: {
+				name: role,
+				identity: null,
+				resolves: false,
+				reads_board: null,
+				...app,
+				error: `the identity of ${role} is not available`,
+			},
 		};
 	}
 	try {
 		await projectIdOf(github, board);
 		return {
-			name: role,
-			identity: github.identity,
-			resolves: true,
-			reads_board: true,
-			...app,
+			login,
+			report: {
+				name: role,
+				identity: github.identity,
+				resolves: true,
+				reads_board: true,
+				...app,
+			},
 		};
 	} catch (error) {
 		return {
-			name: role,
-			identity: github.identity,
-			resolves: true,
-			reads_board: false,
-			...app,
-			read_error: safeMessage(error),
+			login,
+			report: {
+				name: role,
+				identity: github.identity,
+				resolves: true,
+				reads_board: false,
+				...app,
+				read_error: safeMessage(error),
+			},
 		};
 	}
+}
+
+async function teamReport(
+	github: GitHubApi,
+	board: Board,
+	roles: { name: string; login: string | null }[],
+) {
+	const logins = new Map(roles.map(({ name, login }) => [name, login]));
+	const reviewResolves = roles.some(
+		({ name, login }) =>
+			login !== null &&
+			Object.hasOwn(board.settings.roles, name) &&
+			board.settings.roles[name]?.kind === "review",
+	);
+	const setupLogin = reviewResolves
+		? await github.login().catch(() => null)
+		: undefined;
+	const differences = [
+		...teamDifferences(board.settings, board.config.statuses),
+		...loginDifferences(board.settings, logins, setupLogin),
+	];
+	return { matches: differences.length === 0, differences };
 }
 
 const workflowWarning = (unmapped: string[] | null) =>
@@ -186,17 +219,23 @@ async function checkBoard(
 			(value) => ({ value }),
 			(error: unknown) => ({ error: safeMessage(error) }),
 		);
-	const [setup, workflows, issueType, roles] = await Promise.all([
+	const [setup, workflows, issueType, resolved] = await Promise.all([
 		settled(inspectBoard(github, board)),
 		settled(statusWorkflows(github, board)),
 		issueTypeReport(github, board),
 		Promise.all(
-			Object.keys(board.settings.roles).map((role) =>
-				roleReport(client, board, role),
-			),
+			Object.keys(board.settings.roles).map(async (role) => ({
+				name: role,
+				...(await roleReport(client, board, role)),
+			})),
 		),
 	]);
-	const common = { issue_type: issueType, labels, roles };
+	const common = {
+		issue_type: issueType,
+		labels,
+		roles: resolved.map(({ report }) => report),
+		team: await teamReport(github, board, resolved),
+	};
 	if ("error" in setup) {
 		return {
 			...boardRef(board),
@@ -419,7 +458,7 @@ export function registerSetupTools(server: McpServer, context: ToolContext) {
 		"check_setup",
 		{
 			description:
-				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the priority field, which the fields map names and is Priority by default, fields with the right name but the wrong type, and the default issue type on an organization. Reports the board's enabled built-in workflows that set Status, and warns when the board has Status columns no state maps, because GitHub does not say which column a workflow sets. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. Acts as your gh login, so it does not run in CI.",
+				"Check what each configured board is missing, changing nothing. Reports missing Status columns, claim fields and the priority field, which the fields map names and is Priority by default, fields with the right name but the wrong type, and the default issue type on an organization. Reports the board's enabled built-in workflows that set Status, and warns when the board has Status columns no state maps, because GitHub does not say which column a workflow sets. For each role, reports whether its identity resolves, whether it can read the board and whether its App is installed on the owner. In team, compares the settings with what the roles lestrade, watson and holmes need: the eight logical states, each role, its kind, lane and moves, and a login of its own for the review role. Acts as your gh login, so it does not run in CI.",
 			inputSchema: checkInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},

@@ -3,7 +3,9 @@ import { generateKeyPairSync } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { stringify } from "yaml";
 import { createServer } from "../src/server.js";
+import { teamRoles } from "../src/settings/team.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
@@ -504,6 +506,26 @@ describe("check_setup", () => {
 							app_note: "the role's identity is not an App",
 						},
 					],
+					team: {
+						matches: false,
+						differences: [
+							'the board maps no Status column to the state "backlog"',
+							'the board maps no Status column to the state "ready"',
+							'the board maps no Status column to the state "approved"',
+							'the board maps no Status column to the state "escalated"',
+							"the settings have no role lestrade",
+							"the lane of watson is triage, and the team needs ready, development",
+							"watson cannot move from ready to development, which the team needs",
+							"watson cannot move from development to review, which the team needs",
+							"watson cannot move from development to triage, which the team needs",
+							"watson cannot move from approved to review, which the team needs",
+							"watson cannot move from ready to escalated, which the team needs",
+							"watson cannot move from development to escalated, which the team needs",
+							"watson cannot move from review to escalated, which the team needs",
+							"watson cannot move from approved to escalated, which the team needs",
+							"the settings have no role holmes",
+						],
+					},
 				},
 			],
 		});
@@ -1819,4 +1841,171 @@ describe("setup tools in CI", () => {
 			});
 		}
 	}
+});
+
+describe("check_setup team", () => {
+	const allStates = `
+  - owner: acme
+    ownerType: organization
+    project: 4
+    repos: [acme/api]
+    statuses:
+      triage: Inbox
+      backlog: Backlog
+      ready: Ready
+      development: In progress
+      review: In review
+      approved: Approved
+      escalated: Escalated
+      done: Done`;
+
+	const teamSection = (reviewIdentity: string) => `
+${stringify({
+	identities: {
+		"build-token": { mode: "token", env: "BUILD_TOKEN", login: "jdoe-build" },
+		"review-token": { mode: "token", env: "REVIEW_TOKEN", login: "admin-two" },
+	},
+	roles: Object.fromEntries(
+		Object.entries(teamRoles).map(([name, role]) => [
+			name,
+			{
+				...role,
+				identity: role.kind === "review" ? reviewIdentity : "build-token",
+			},
+		]),
+	),
+	claims: { staleAfterMinutes: 240 },
+})}`;
+
+	const reviewerRoute: Route = (entry) => ({
+		status: 200,
+		body: {
+			login:
+				entry.auth === buildToken
+					? "jdoe-build"
+					: entry.auth === otherAdminToken
+						? "reviewer"
+						: "admin",
+		},
+	});
+
+	const team = async (settings: string, user: Route = reviewerRoute) => {
+		fake({
+			rest: {
+				[settingsRoute("acme")]: contents(settings),
+				"GET /user": user,
+			},
+			graphql: {
+				...boardRoutes(completeBoard()),
+				ProjectId: projectReply("PVT_acme4"),
+			},
+		});
+		const result = await call("check_setup", { owner: "acme" });
+		expectNoCredentialSource(result.text);
+		return result.json().boards[0].team;
+	};
+
+	it("matches settings with the eight states and the proposal's roles, each review role on a login of its own", async () => {
+		expect(
+			await team(settingsFile(allStates, teamSection("review-token"))),
+		).toEqual({ matches: true, differences: [] });
+	});
+
+	it("names a review role that acts as the same login as the build and triage roles", async () => {
+		expect(
+			await team(settingsFile(allStates, teamSection("build-token"))),
+		).toEqual({
+			matches: false,
+			differences: [
+				"holmes acts as the same login as lestrade and watson. GitHub refuses a review by a pull request's author, so a review role needs a login of its own.",
+			],
+		});
+	});
+
+	it("names a review role that acts as the gh login that runs the setup", async () => {
+		expect(
+			await team(
+				settingsFile(allStates, teamSection("review-token")),
+				userRoute,
+			),
+		).toEqual({
+			matches: false,
+			differences: [
+				"holmes acts as the gh login that runs the setup. Agents open pull requests with a person's gh login, and GitHub refuses a review by a pull request's author, so a review role needs a login of its own.",
+			],
+		});
+	});
+
+	it("compares no login of a review identity that does not resolve, and reads no setup login for it", async () => {
+		const { calls } = fake({
+			commands: { [gh]: adminToken, [`${gh} --user jdoe-build`]: buildToken },
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(allStates, teamSection("review-token")),
+				),
+				"GET /user": reviewerRoute,
+			},
+			graphql: {
+				...boardRoutes(completeBoard()),
+				ProjectId: projectReply("PVT_acme4"),
+			},
+		});
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(
+			board.roles.find((role: { name: string }) => role.name === "holmes"),
+		).toMatchObject({ resolves: false });
+		expect(board.team).toEqual({ matches: true, differences: [] });
+		expect(
+			calls.filter(
+				(entry) => entry.path === "/user" && entry.auth === adminToken,
+			),
+		).toEqual([]);
+	});
+
+	it("reports the team beside the error of a board that could not be read", async () => {
+		fake({
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(allStates, teamSection("build-token")),
+				),
+				"GET /user": reviewerRoute,
+			},
+			graphql: {
+				...boardRoutes(completeBoard()),
+				SetupBoard: { status: 502, body: { message: "Bad Gateway" } },
+				ProjectId: projectReply("PVT_acme4"),
+			},
+		});
+
+		const board = (await call("check_setup", { owner: "acme" })).json()
+			.boards[0];
+
+		expect(board.needs_setup).toBeNull();
+		expect(board.error).toEqual(expect.any(String));
+		expect(board.team.differences).toEqual([
+			"holmes acts as the same login as lestrade and watson. GitHub refuses a review by a pull request's author, so a review role needs a login of its own.",
+		]);
+	});
+
+	it("says when the setup login cannot be read, so the review role was not compared with it", async () => {
+		const unreadable: Route = (entry) =>
+			entry.auth === adminToken
+				? { status: 500, body: { message: "Server Error" } }
+				: reviewerRoute(entry);
+
+		expect(
+			await team(
+				settingsFile(allStates, teamSection("review-token")),
+				unreadable,
+			),
+		).toEqual({
+			matches: false,
+			differences: [
+				"the login of the setup could not be read, so the login of holmes was not compared with it",
+			],
+		});
+	});
 });

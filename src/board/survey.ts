@@ -69,7 +69,52 @@ const surveyAnswer = z.object({
 		.nullable(),
 });
 
+const maxFieldPages = 10;
+
+const fieldsQuery = `query SurveyFields($owner: String!, $number: Int!, $after: String) {
+	repositoryOwner(login: $owner) {
+		... on ProjectV2Owner {
+			projectV2(number: $number) {
+				fields(first: 100, after: $after) {
+					pageInfo { hasNextPage endCursor }
+					nodes { ... on ProjectV2FieldCommon { name dataType } }
+				}
+			}
+		}
+	}
+}`;
+
+const fieldsAnswer = z.object({
+	repositoryOwner: z
+		.object({
+			projectV2: z
+				.object({
+					fields: z.object({
+						pageInfo: z.object({
+							hasNextPage: z.boolean(),
+							endCursor: z.string().nullable(),
+						}),
+						nodes: z.array(
+							z
+								.object({
+									name: z.string().optional(),
+									dataType: z.string().optional(),
+								})
+								.nullable(),
+						),
+					}),
+				})
+				.nullish(),
+		})
+		.nullable(),
+});
+
 export type StatusField = "single_select" | "missing" | "not_single_select";
+
+export interface SurveyField {
+	name: string;
+	type: string;
+}
 
 export interface BoardSurvey {
 	owner: string;
@@ -80,6 +125,38 @@ export interface BoardSurvey {
 	repos: string[];
 	otherOwnerRepos: string[];
 	allItemsRead: boolean;
+	fields: SurveyField[];
+	allFieldsRead: boolean;
+}
+
+async function surveyFields(
+	github: GitHubApi,
+	owner: string,
+	number: number,
+	notFound: BoardError,
+) {
+	const fields: SurveyField[] = [];
+	let after: string | null = null;
+	for (let page = 0; page < maxFieldPages; page += 1) {
+		const answer: z.output<typeof fieldsAnswer> = parsed(
+			fieldsAnswer,
+			await github.graphql(fieldsQuery, { owner, number, after }),
+			"board fields",
+		);
+		const project = answer.repositoryOwner?.projectV2;
+		if (project === null || project === undefined) throw notFound;
+		for (const node of project.fields.nodes) {
+			if (node?.name !== undefined && node.dataType !== undefined) {
+				fields.push({ name: node.name, type: node.dataType });
+			}
+		}
+		const { hasNextPage, endCursor } = project.fields.pageInfo;
+		if (!hasNextPage || endCursor === null) {
+			return { fields, allFieldsRead: !hasNextPage };
+		}
+		after = endCursor;
+	}
+	return { fields, allFieldsRead: false };
 }
 
 export async function surveyBoard(
@@ -129,6 +206,8 @@ export async function surveyBoard(
 			repos: [],
 			otherOwnerRepos: [],
 			allItemsRead: false,
+			fields: [],
+			allFieldsRead: false,
 		};
 		for (const node of project.items.nodes) {
 			const name = node?.content?.repository?.nameWithOwner;
@@ -149,6 +228,7 @@ export async function surveyBoard(
 	const owned = (name: string) => same(name.split("/")[0] ?? "", survey.owner);
 	return {
 		...survey,
+		...(await surveyFields(github, owner, number, notFound)),
 		repos: names.filter(owned),
 		otherOwnerRepos: names.filter((name) => !owned(name)),
 	};

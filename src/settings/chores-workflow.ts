@@ -24,7 +24,7 @@ const titles = {
 
 const fullSha = /^[0-9a-f]{40}$/i;
 const shortSha = /^[0-9a-f]{4,39}$/i;
-const releaseTag =
+export const releaseTag =
 	/^(?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
 const shownRef = /^[\w./-]{1,100}$/;
 
@@ -439,6 +439,7 @@ function scopeRefusal(
 	github: GitHubApi,
 	owner: string,
 	base: string,
+	push: boolean | null,
 	branch: () => BranchState,
 ) {
 	return async (error: GitHubError) => {
@@ -461,9 +462,18 @@ function scopeRefusal(
 		return new WriteRefusal(
 			[
 				`GitHub refused to write ${workflowPath} in ${owner}/${settingsRepo} with ${error.status}, so no pull request was opened.`,
-				"GitHub answers this way when the token of the gh login lacks the workflow scope, which every change to a workflow file needs.",
-				"Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again.",
-				`When the scope is there, check that ${github.identity} can push to ${owner}/${settingsRepo}.`,
+				...(push === true
+					? [
+							`GitHub reports that ${github.identity} can push to ${owner}/${settingsRepo}, so the likely cause is a token of the gh login without the workflow scope, which every change to a workflow file needs.`,
+							"An archived repository, an organization's single sign-on that the token has not passed, and a fine-grained token without workflow write give the same answer.",
+							"Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again.",
+						]
+					: [
+							"GitHub answers this way when the token of the gh login lacks the workflow scope, which every change to a workflow file needs.",
+							"Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again.",
+							`When the scope is there, check that ${github.identity} can push to ${owner}/${settingsRepo}.`,
+						]),
+				`GitHub's message: ${error.message}.`,
 				left,
 			].join(" "),
 		);
@@ -486,7 +496,7 @@ export async function openChoresPullRequest(
 		tool,
 		"chores",
 	);
-	const { base, main } = repository;
+	const { base, main, push } = repository;
 	const head = await repository.headSha();
 	const settings = await loadSettingsFromGitHub(
 		owner,
@@ -504,8 +514,7 @@ export async function openChoresPullRequest(
 		warning: warningOf(settings),
 		file: built.text,
 	};
-	const run = `gh workflow run ${workflowFile} --repo ${owner}/${settingsRepo}`;
-	const next = `${check} Give the person the pull request's url, and wait until they merge it. Then start the first run with ${run}.`;
+	const next = `${check} Give the person the pull request's url, and wait until they merge it. Then call check_chores, which says whether the workflow is on and whether a run is still needed.`;
 
 	const alreadyOpen = async (
 		pull_request: NonNullable<Awaited<ReturnType<typeof repository.openPull>>>,
@@ -539,7 +548,7 @@ export async function openChoresPullRequest(
 			branch: null,
 			...facts,
 			message: `${main} already holds this workflow file, so there is nothing to do`,
-			next: `${check} Then start a run with ${run}.`,
+			next: `${check} Then call check_chores, which says whether the workflow is on and whether a run is still needed.`,
 		};
 	}
 	if (current !== null && !replace) {
@@ -550,10 +559,15 @@ export async function openChoresPullRequest(
 			differences: differences(current.text, built.text),
 			...facts,
 			message: `${main} already holds a different ${workflowPath}, so it was left alone and no pull request was opened`,
-			next: `Show the person the differences. Replacing the file is their decision. When they want it replaced, run ${tool} again with replace: true. When they keep their file, check that it reads the secrets above. ${check} Then start a run with ${run}.`,
+			next: `Show the person the differences. Replacing the file is their decision. When they want it replaced, run ${tool} again with replace: true. When they keep their file, check that it reads the secrets above. ${check} Then call check_chores, which says whether the workflow is on and whether a run is still needed.`,
 		};
 	}
 
+	if (push === false) {
+		throw new BoardError(
+			`GitHub reports that ${github.identity} cannot push to ${owner}/${settingsRepo}, so nothing was written and no pull request was opened. Every change to a workflow file needs push access, so a refreshed workflow scope does not help. Ask an admin of ${owner} for write access to ${owner}/${settingsRepo}, or pass in login a gh login that has it. Then run ${tool} again.`,
+		);
+	}
 	const branch = await prepareBranch(github, owner, base, main, head);
 	const moved = branch === "moved";
 	const withMove = <T extends { message: string }>(answer: T) =>
@@ -577,7 +591,7 @@ export async function openChoresPullRequest(
 				current === null ? null : main,
 			),
 			branchReady: true,
-			refusedWrite: scopeRefusal(github, owner, base, () => branch),
+			refusedWrite: scopeRefusal(github, owner, base, push, () => branch),
 		});
 	} catch (error) {
 		if (
@@ -604,4 +618,257 @@ export async function openChoresPullRequest(
 				: `opened a pull request that replaces ${workflowPath} in ${owner}/${settingsRepo}`,
 		next,
 	});
+}
+
+const fileAnswer = z.object({
+	sha: z.string().min(1),
+	encoding: z.literal("base64"),
+	content: z.string(),
+});
+const workflowAnswer = z.object({ state: z.string().regex(/^[a-z_]{1,40}$/) });
+const runAnswer = z.object({
+	id: z.int().positive(),
+	html_url: z.string(),
+	event: z.string(),
+	head_sha: z.string().regex(/^[0-9a-f]{40}$/i),
+	created_at: z.string(),
+	conclusion: z
+		.string()
+		.regex(/^[a-z_]{1,40}$/)
+		.nullable(),
+});
+const runsAnswer = z.object({ workflow_runs: z.array(runAnswer) });
+
+const completedRead = 20;
+const cancelledLimit = 3;
+
+const turnedOff: Record<string, string> = {
+	disabled_manually: "Someone turned the workflow off.",
+	disabled_inactivity:
+		"GitHub turned the workflow off, because the repository had no activity for a time.",
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	value !== null && typeof value === "object" && !Array.isArray(value);
+
+const actionStep = (value: unknown) => {
+	const jobs = isRecord(value) && isRecord(value.jobs) ? value.jobs : {};
+	return Object.values(jobs)
+		.flatMap((job) =>
+			isRecord(job) && Array.isArray(job.steps) ? job.steps : [],
+		)
+		.find(
+			(step): step is Record<string, unknown> =>
+				isRecord(step) &&
+				typeof step.uses === "string" &&
+				step.uses.startsWith(`${actionRepo}@`),
+		);
+};
+
+const normalized = (value: unknown) =>
+	String(value)
+		.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_match, inner) => expression(inner))
+		.trim();
+
+const dispatchable = (on: unknown) =>
+	on === "workflow_dispatch" ||
+	(Array.isArray(on) && on.includes("workflow_dispatch")) ||
+	(isRecord(on) && Object.hasOwn(on, "workflow_dispatch"));
+
+export function workflowFit(text: string, owner: string, settings: Settings) {
+	let current: unknown;
+	try {
+		current = parse(text);
+	} catch {
+		return { ref: null, problems: ["the file is not valid YAML"] };
+	}
+	const step = actionStep(current);
+	if (step === undefined) {
+		return { ref: null, problems: [`no step of the file uses ${actionRepo}`] };
+	}
+	const named = String(step.uses).slice(actionRepo.length + 1);
+	let ref: string;
+	try {
+		ref = pinnedRef(named);
+	} catch {
+		return {
+			ref: null,
+			problems: [
+				`the step that uses ${actionRepo} pins no release tag or full commit SHA`,
+			],
+		};
+	}
+	const wanted = actionStep(parse(choresWorkflow(owner, ref, settings).text));
+	const problems: string[] = [];
+	if (!isRecord(current) || !dispatchable(current.on)) {
+		problems.push(
+			"the file cannot be started by hand, because it has no workflow_dispatch",
+		);
+	}
+	for (const part of ["with", "env"] as const) {
+		const expected = isRecord(wanted?.[part]) ? wanted[part] : {};
+		const actual = isRecord(step[part]) ? step[part] : {};
+		for (const [key, value] of Object.entries(expected)) {
+			if (normalized(actual[key]) !== normalized(value)) {
+				problems.push(
+					`the step does not set ${part}.${key} to ${String(value)}`,
+				);
+			}
+		}
+	}
+	return { ref, problems };
+}
+
+export async function checkChores(github: GitHubApi, owner: string) {
+	const base = `/repos/${encodeURIComponent(owner)}/${settingsRepo}`;
+	const repository = await unlessMissing(() => github.rest("GET", base));
+	if (repository === null) {
+		throw new BoardError(
+			`GitHub finds no ${settingsRepo} repository of ${owner} that ${github.identity} can read, so the chores workflow was not checked`,
+		);
+	}
+	const main = parsed(
+		actionRepoAnswer,
+		repository,
+		"repository",
+	).default_branch;
+	const repo = `${owner}/${settingsRepo}`;
+	const run = `gh workflow run ${workflowFile} --repo ${repo}`;
+	const fileAt = async (ref: string) => {
+		const answer = await unlessMissing(() =>
+			github.rest(
+				"GET",
+				`${base}/contents/${workflowPath}?${new URLSearchParams({ ref })}`,
+			),
+		);
+		if (answer === null) return null;
+		const file = parsed(fileAnswer, answer, "workflow file");
+		return {
+			sha: file.sha,
+			text: Buffer.from(file.content, "base64").toString("utf8"),
+		};
+	};
+	const current = await fileAt(main);
+	const facts = { owner, repository: repo, path: workflowPath };
+	if (current === null) {
+		return {
+			...facts,
+			workflow_file: false,
+			pinned_ref: null,
+			file_problems: [],
+			state: null,
+			last_run: null,
+			cancelled_runs: 0,
+			last_success: null,
+			ready: false,
+			next: `${main} of ${repo} holds no ${workflowPath}. Open it with ${tool}.`,
+		};
+	}
+	const settings = await loadSettingsFromGitHub(
+		owner,
+		githubFileReader(github),
+	);
+	const fit =
+		settings === null
+			? {
+					ref: null,
+					problems: [
+						`${main} of ${repo} holds no settings file ${settingsPath}, so the file cannot be compared with the settings`,
+					],
+				}
+			: workflowFit(current.text, owner, settings);
+	const workflowUrl = `${base}/actions/workflows/${workflowFile}`;
+	const workflow = await unlessMissing(() => github.rest("GET", workflowUrl));
+	const state =
+		workflow === null
+			? null
+			: parsed(workflowAnswer, workflow, "workflow").state;
+	const runsOf = async (status: string, count: number) =>
+		workflow === null
+			? []
+			: parsed(
+					runsAnswer,
+					await github.rest(
+						"GET",
+						`${workflowUrl}/runs?${new URLSearchParams({ status, per_page: String(count) })}`,
+					),
+					"workflow runs",
+				).workflow_runs;
+	const recent = await runsOf("completed", completedRead);
+	const judgedAt = recent.findIndex(
+		({ conclusion }) => conclusion !== "cancelled" && conclusion !== "skipped",
+	);
+	const completed = judgedAt === -1 ? undefined : recent[judgedAt];
+	const cancelled = (
+		judgedAt === -1 ? recent : recent.slice(0, judgedAt)
+	).filter(({ conclusion }) => conclusion === "cancelled").length;
+	const [success] = await runsOf("success", 1);
+	const runFacts = (entry: z.output<typeof runAnswer>) => ({
+		id: entry.id,
+		url: entry.html_url,
+		event: entry.event,
+		created_at: entry.created_at,
+	});
+	const lastRun =
+		completed === undefined
+			? null
+			: { ...runFacts(completed), conclusion: completed.conclusion };
+	const lastSuccess =
+		success === undefined
+			? null
+			: {
+					...runFacts(success),
+					current_file: (await fileAt(success.head_sha))?.sha === current.sha,
+				};
+	const cancelledSeries = cancelled >= cancelledLimit;
+	const ready =
+		state === "active" &&
+		fit.problems.length === 0 &&
+		!cancelledSeries &&
+		lastRun?.conclusion === "success" &&
+		lastSuccess?.current_file === true;
+	const cancelledNote =
+		cancelled === 0
+			? ""
+			: ` ${plural(cancelled, "newer completed run")} ${cancelled === 1 ? "was" : "were"} cancelled. A concurrency group cancels a waiting run when a newer one queues, and a run that hits its time limit can also show as cancelled.`;
+	const next = (() => {
+		if (fit.problems.length > 0) {
+			const pinned =
+				fit.ref === null
+					? ""
+					: ` The file pins ${fit.ref}. The problems compare it with what this version of workbench-board writes, so an input that a newer version added, and that ${fit.ref} does not read, shows here too.`;
+			return `The ${workflowPath} on ${main} does not read what the merged settings need, as file_problems says.${pinned} Show the person file_problems${fit.ref === null ? "" : " and the pinned ref"}. After their yes, call ${tool} with ref set to <tag>, the version of this setup, and replace: true, which opens a pull request that replaces the file at that version. When the person wants to keep ${fit.ref ?? "the pinned version"}, check in the README at that ref which inputs and secrets it reads, and leave out any problem it does not read. Then call check_chores again.`;
+		}
+		if (state === null) {
+			return `GitHub lists no workflow for ${workflowPath} yet. Call check_chores again every 30 seconds, for at most 5 minutes. When GitHub still lists none, give the person https://github.com/${repo}/actions, say that GitHub does not list the workflow, and stop.`;
+		}
+		if (state !== "active") {
+			return `${turnedOff[state] ?? `GitHub reports the workflow as ${state}, so it does not run.`} Turning it on is the person's decision. After their yes, run gh workflow enable ${workflowFile} --repo ${repo}, then call check_chores again.`;
+		}
+		if (cancelledSeries || (lastRun === null && cancelled > 0)) {
+			return `The newest ${plural(cancelled, "completed run")} ${cancelled === 1 ? "was" : "were"} cancelled, which can also mean that ${cancelled === 1 ? "it" : "each"} hit its time limit. Show the person the log of the newest one, from gh run view ${recent[0]?.id} --repo ${repo} --log, and find the cause with them. Then, after their yes, start a run with ${run}.`;
+		}
+		if (lastRun !== null && lastRun.conclusion !== "success") {
+			return `The newest completed run ended as ${lastRun.conclusion ?? "unknown"}, so the workflow does not work now. Show the person its log, from gh run view ${lastRun.id} --repo ${repo} --log, and fix the cause with them. Then, after their yes, start a run with ${run}.`;
+		}
+		if (lastSuccess === null) {
+			return `No run of the workflow has succeeded yet. After the person's yes, start one with ${run}.`;
+		}
+		if (!lastSuccess.current_file) {
+			return `The newest successful run used an older ${workflowPath}, so it does not show that the current file works. The next scheduled run shows it too, but GitHub can start a scheduled run hours late, or only a few a day. Let the person choose: wait for that run and call check_chores again later, or, after their yes, start a run now with ${run}.`;
+		}
+		return `the workflow is on, it fits the merged settings, and its newest completed run that was not cancelled or skipped succeeded with the current ${workflowPath}, so there is nothing to do.${cancelledNote}`;
+	})();
+	return {
+		...facts,
+		workflow_file: true,
+		pinned_ref: fit.ref,
+		file_problems: fit.problems,
+		state,
+		last_run: lastRun,
+		cancelled_runs: cancelled,
+		last_success: lastSuccess,
+		ready,
+		next,
+	};
 }

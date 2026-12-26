@@ -4,7 +4,10 @@ import { BoardError, fieldsOf, laneOf, same } from "../board/model.js";
 import { type BoardSurvey, listBoards, surveyBoard } from "../board/survey.js";
 import { githubFileReader } from "../github/file-reader.js";
 import { GitHubError } from "../github/http.js";
-import { openChoresPullRequest } from "../settings/chores-workflow.js";
+import {
+	checkChores,
+	openChoresPullRequest,
+} from "../settings/chores-workflow.js";
 import {
 	loadSettingsFromGitHub,
 	SettingsError,
@@ -17,6 +20,7 @@ import {
 	type KeptApps,
 	keptApps,
 	mapColumns,
+	mapFields,
 } from "../settings/propose.js";
 import { openSettingsPullRequest } from "../settings/pull-request.js";
 import { login, repo, type Settings } from "../settings/schema.js";
@@ -25,7 +29,7 @@ import { answer, safeMessage } from "./respond.js";
 import { loginInput, setupApi } from "./setup.js";
 
 const ciRefusal =
-	"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
+	"list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
 
 const owner = login.describe(
 	`The board owner's GitHub login. Its settings go to <owner>/${settingsRepo}.`,
@@ -119,6 +123,8 @@ const choresInput = z.object({
 	login: loginInput,
 });
 
+const checkChoresInput = z.object({ owner, login: loginInput });
+
 const nextStep =
 	"Show the proposal to the person. Pass an edited proposal back to check it. Once they accept it and no input is needed, pass it to open_settings_pr.";
 
@@ -183,6 +189,127 @@ async function listOwnerBoards(
 	};
 }
 
+function keptFields(existing: Settings | null, survey: BoardSurvey) {
+	return existing?.boards.find(
+		(board) =>
+			same(board.owner, survey.owner) && board.project === survey.project,
+	)?.fields;
+}
+
+function fieldsFor(survey: BoardSurvey, existing: Settings | null) {
+	return keptFields(existing, survey) ?? mapFields(survey.fields).fields;
+}
+
+const listed = (names: string[]) =>
+	names.length < 2
+		? (names[0] ?? "")
+		: `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+
+function keptMapNote(
+	survey: BoardSurvey,
+	kept: Record<string, string>,
+	inMap: string,
+) {
+	const detected: Record<string, string> =
+		mapFields(survey.fields).fields ?? {};
+	const leftOut = Object.entries(detected).filter(
+		([logical]) => !Object.hasOwn(kept, logical),
+	);
+	const absent = survey.allFieldsRead
+		? Object.values(kept).filter(
+				(name) => !survey.fields.some((field) => field.name === name),
+			)
+		: [];
+	if (leftOut.length === 0 && absent.length === 0) return [];
+	return [
+		[
+			...(leftOut.length > 0
+				? [
+						`The kept fields map leaves out ${listed(leftOut.map(([logical, name]) => `${logical} (${JSON.stringify(name)})`))}, which the board has.`,
+					]
+				: []),
+			...(absent.length > 0
+				? [
+						`${leftOut.length > 0 ? "It" : "The kept fields map"} names ${quoted(absent)}, which the board does not have.`,
+					]
+				: []),
+			`The map stays as it is. To change it, edit ${inMap}.`,
+		].join(" "),
+	];
+}
+
+function fieldNotes(
+	survey: BoardSurvey,
+	existing: Settings | null,
+	pending: boolean,
+) {
+	const inMap = pending
+		? "the board's fields map once the proposal is offered"
+		: "the board's fields map in the proposal";
+	const unread = survey.allFieldsRead
+		? []
+		: [
+				`The board has more fields than were read, so a scoring field may be missing from its fields map, and two fields that fit one logical field may not be reported. Check the board's fields, and edit ${inMap}.`,
+			];
+	const kept = keptFields(existing, survey);
+	if (kept !== undefined) {
+		return [
+			...unread,
+			`The board's fields map was kept from the existing settings file of ${survey.owner}, so scoring goes on with the same fields.`,
+			...keptMapNote(survey, kept, inMap),
+		];
+	}
+	const mapped = mapFields(survey.fields);
+	const blocked = survey.fields.some(
+		(field) => field.name === "Priority" && field.type !== "NUMBER",
+	);
+	const priorityTail =
+		" When the fields map leaves priority out, the number field named Priority is used.";
+	const wrongTypeTail = (logical: string, name: string, used?: string) => {
+		if (used !== undefined)
+			return ` ${JSON.stringify(used)} is used as ${logical} instead.`;
+		if (logical !== "priority") return "";
+		return name === "Priority"
+			? ` Rename the field "Priority" on the board, or name another number field as priority in ${inMap}, because setup_board cannot add the number field Priority beside it.`
+			: blocked
+				? ""
+				: priorityTail;
+	};
+	const unrecognised = mapped.unrecognised;
+	const others = mapped.otherSingleSelects;
+	return [
+		...unread,
+		...mapped.ambiguous.map(
+			({ logical, names }) =>
+				`The fields ${quoted(names)} could each be ${logical}, so nothing is mapped for ${logical}. Name the one that scoring writes as ${logical} in ${inMap}.${logical === "priority" && !blocked ? priorityTail : ""}`,
+		),
+		...mapped.wrongType.map(
+			({ logical, name, type, used }) =>
+				`The field ${JSON.stringify(name)} could be ${logical}, but it is ${type}, and scoring writes ${logical} ${logical === "priority" ? "as a number" : "as a single select"}, so it is not mapped.${wrongTypeTail(logical, name, used)}`,
+		),
+		...(mapped.otherNumbers.length > 0
+			? [
+					`No number field was recognised as priority. If one of the number fields ${quoted(mapped.otherNumbers)} holds it, name it as priority in ${inMap}.${blocked ? "" : " Otherwise setup_board adds a number field named Priority."}`,
+				]
+			: []),
+		...(mapped.candidatesFound
+			? []
+			: [
+					"The board has no scoring field that was recognised, so the board gets no fields map, and triage skips scoring there.",
+				]),
+		...(unrecognised.length > 0 && others.length > 0
+			? [
+					`No field was recognised as ${listed(unrecognised)}. If one of the single-select fields ${quoted(others)} holds ${plural(unrecognised.length, "it", "one of them")}, name it in ${inMap}. Otherwise scoring skips ${plural(unrecognised.length, "it", "them")}.`,
+				]
+			: []),
+		...(unrecognised.length > 0 && others.length === 0 && mapped.candidatesFound
+			? [
+					`The board has no field for ${listed(unrecognised)}, so scoring skips ${plural(unrecognised.length, "it", "them")}.`,
+				]
+			: []),
+	];
+}
+
 function boardFacts(survey: BoardSurvey) {
 	const { statuses, unmapped } = mapColumns(survey.columns);
 	return {
@@ -198,12 +325,19 @@ function boardFacts(survey: BoardSurvey) {
 		repos_on_board: survey.repos,
 		other_owner_repos: survey.otherOwnerRepos,
 		all_items_read: survey.allItemsRead,
+		all_fields_read: survey.allFieldsRead,
 	};
 }
 
-function boardNotes(survey: BoardSurvey, several: boolean) {
+function boardNotes(
+	survey: BoardSurvey,
+	several: boolean,
+	existing: Settings | null,
+	pending = false,
+) {
 	const mapped = mapColumns(survey.columns);
 	return [
+		...fieldNotes(survey, existing, pending),
 		...(survey.statusField === "missing"
 			? [
 					"The board has no Status field. After the settings are merged, setup_board creates it with every column.",
@@ -379,6 +513,9 @@ async function proposeSettings(
 	const keptNames = [
 		...new Set(Object.values(kept).map((entry) => entry.name)),
 	];
+	const anyFieldsKept = surveys.some(
+		(survey) => keptFields(existing, survey) !== undefined,
+	);
 	const proposalFor = (served: Map<number, string[]>) =>
 		buildProposal({
 			owner: boardOwner,
@@ -388,6 +525,7 @@ async function proposeSettings(
 				project: survey.project,
 				columns: survey.columns,
 				repos: served.get(survey.project) ?? [],
+				fields: fieldsFor(survey, existing),
 			})),
 			identities,
 			buildAppId: input.build_app_id,
@@ -416,7 +554,7 @@ async function proposeSettings(
 				owner_type: ownerType,
 				boards: surveys.map((survey) => ({
 					...boardFacts(survey),
-					notes: boardNotes(survey, true),
+					notes: boardNotes(survey, true, existing, true),
 				})),
 				shared_repos: shared,
 				inputs_needed: unplaced.map((entry) => `repo_boards.${entry.repo}`),
@@ -453,7 +591,7 @@ async function proposeSettings(
 			: []),
 		...(keptNames.length > 0
 			? [
-					`The App identities ${keptNames.join(", ")} were kept from the existing settings file of ${boardOwner}, with their App ids, Keychain entries and environment names. Nothing else was taken from that file.`,
+					`The App identities ${keptNames.join(", ")} were kept from the existing settings file of ${boardOwner}, with their App ids, Keychain entries and environment names. ${anyFieldsKept ? "Apart from the fields maps that the board notes name, nothing else" : "Nothing else"} was taken from that file.`,
 				]
 			: []),
 		identities === "apps"
@@ -478,7 +616,7 @@ async function proposeSettings(
 			owner_type: ownerType,
 			...boardFacts(first),
 			...checked,
-			notes: [...boardNotes(first, false), ...ownerNotes],
+			notes: [...boardNotes(first, false, existing), ...ownerNotes],
 			proposal: built.proposal,
 			file,
 			next: nextStep,
@@ -490,7 +628,7 @@ async function proposeSettings(
 		boards: surveys.map((survey) => ({
 			...boardFacts(survey),
 			repos: served.get(survey.project) ?? [],
-			notes: boardNotes(survey, true),
+			notes: boardNotes(survey, true, existing),
 		})),
 		shared_repos: shared,
 		...checked,
@@ -592,6 +730,13 @@ async function openChoresPr(
 	);
 }
 
+async function checkChoresTool(
+	{ client }: ToolContext,
+	input: z.output<typeof checkChoresInput>,
+) {
+	return checkChores(setupApi(client, input.login, ciRefusal), input.owner);
+}
+
 export function registerSettingsTools(server: McpServer, context: ToolContext) {
 	server.registerTool(
 		"list_boards",
@@ -607,7 +752,7 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 		"propose_settings",
 		{
 			description:
-				"Propose a settings file for one or several boards of an owner from what each board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles with each role's lane, each board's fields map with its priority field, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Pass project for one board, or projects for the boards the person picked. One board serves each repository: when chosen boards share a repository, the answer names each shared repository and its boards, and offers no proposal until repo_boards places each one on a board. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
+				"Propose a settings file for one or several boards of an owner from what each board holds: its Status columns mapped to the logical states, the columns no state maps to, the owner's repositories with items on the board, the lestrade, watson and holmes roles with each role's lane, each board's fields map from its scoring fields matched by common names, or kept from the existing settings file, with notes on any field it could not decide, two Apps on an organization or two token identities on a user account, the claim fields and an empty Flare map. Pass project for one board, or projects for the boards the person picked. One board serves each repository: when chosen boards share a repository, the answer names each shared repository and its boards, and offers no proposal until repo_boards places each one on a board. Unknown App ids are inputs, left null until given. Pass an edited proposal back to check it. Every proposal is checked by the settings loader with the owner's rules, and an invalid one is refused with its messages. Acts as your gh login, so it does not run in CI.",
 			inputSchema: proposeInput,
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
@@ -642,5 +787,15 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 			},
 		},
 		answer((input) => openChoresPr(context, input)),
+	);
+	server.registerTool(
+		"check_chores",
+		{
+			description:
+				"Check the board chores workflow, .github/workflows/board-chores.yml, in the owner's .github repository, changing nothing. owner, repository and path name it. workflow_file says whether the default branch holds the file. pinned_ref is the workbench-board ref the file pins, and file_problems names what the file lacks against the merged settings, compared with what this version writes. state is GitHub's state of the workflow, such as active or turned off. last_run is the newest completed run that was neither cancelled nor skipped, and cancelled_runs counts the newer cancelled runs. last_success is the newest successful run, and its current_file says whether it used the current file. ready is true only when state is active, file_problems is empty, fewer than three newer runs were cancelled, and last_run succeeded with the current file. next names the next step. Acts as your gh login, so it does not run in CI.",
+			inputSchema: checkChoresInput,
+			annotations: { readOnlyHint: true, openWorldHint: true },
+		},
+		answer((input) => checkChoresTool(context, input)),
 	);
 }

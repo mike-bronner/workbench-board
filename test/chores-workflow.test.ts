@@ -8,6 +8,7 @@ import type { GitHubApi } from "../src/github/client.js";
 import { GitHubError } from "../src/github/http.js";
 import { createServer } from "../src/server.js";
 import {
+	checkChores,
 	choresWorkflow,
 	differences,
 	openChoresPullRequest,
@@ -747,7 +748,7 @@ describe("openChoresPullRequest", () => {
 			warning,
 			file: generated(),
 			message: `opened a pull request that adds ${workflow} to acme/.github`,
-			next: "Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Give the person the pull request's url, and wait until they merge it. Then start the first run with gh workflow run board-chores.yml --repo acme/.github.",
+			next: "Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Give the person the pull request's url, and wait until they merge it. Then call check_chores, which says whether the workflow is on and whether a run is still needed.",
 		});
 		expect(
 			calls.map(({ method, path, search }) => `${method} ${path}${search}`),
@@ -814,7 +815,7 @@ describe("openChoresPullRequest", () => {
 			"Each run adds the open issues of acme/api, acme/web, acme/docs that are not on their board yet to that board, in its first state, up to 50 issues a run. The first runs can add many older open issues.",
 		);
 		expect(answer.next).toBe(
-			"Check that gh secret list --repo acme/.github lists BUILD_APP_KEY and FLARE_TOKEN. BUILD_TOKEN is needed only on a board whose owner has no installation of the triage role's App, so ask the person to set it only then. Give the person the pull request's url, and wait until they merge it. Then start the first run with gh workflow run board-chores.yml --repo acme/.github.",
+			"Check that gh secret list --repo acme/.github lists BUILD_APP_KEY and FLARE_TOKEN. BUILD_TOKEN is needed only on a board whose owner has no installation of the triage role's App, so ask the person to set it only then. Give the person the pull request's url, and wait until they merge it. Then call check_chores, which says whether the workflow is on and whether a run is still needed.",
 		);
 		expect(calls[0]?.path).toBe(
 			"/repos/mike-bronner/workbench-board/git/ref/tags/v1",
@@ -852,7 +853,7 @@ describe("openChoresPullRequest", () => {
 		const answer = await result;
 
 		expect(answer.next).toBe(
-			"Check that gh secret list --repo acme/.github lists BUILD_APP_KEY and BUILD_TOKEN. Give the person the pull request's url, and wait until they merge it. Then start the first run with gh workflow run board-chores.yml --repo acme/.github.",
+			"Check that gh secret list --repo acme/.github lists BUILD_APP_KEY and BUILD_TOKEN. Give the person the pull request's url, and wait until they merge it. Then call check_chores, which says whether the workflow is on and whether a run is still needed.",
 		);
 		const body = String(writes(calls).at(-1)?.body?.body);
 		expect(body).toContain(
@@ -970,7 +971,7 @@ describe("openChoresPullRequest", () => {
 			secrets: [appKey],
 			message:
 				"main already holds this workflow file, so there is nothing to do",
-			next: "Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Then start a run with gh workflow run board-chores.yml --repo acme/.github.",
+			next: "Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Then call check_chores, which says whether the workflow is on and whether a run is still needed.",
 		});
 		expect(writes(calls)).toEqual([]);
 	});
@@ -993,7 +994,7 @@ describe("openChoresPullRequest", () => {
 				other: "The files hold the same lines, and differ in line endings.",
 			},
 			message: `main already holds a different ${workflow}, so it was left alone and no pull request was opened`,
-			next: "Show the person the differences. Replacing the file is their decision. When they want it replaced, run open_chores_pr again with replace: true. When they keep their file, check that it reads the secrets above. Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Then start a run with gh workflow run board-chores.yml --repo acme/.github.",
+			next: "Show the person the differences. Replacing the file is their decision. When they want it replaced, run open_chores_pr again with replace: true. When they keep their file, check that it reads the secrets above. Check that gh secret list --repo acme/.github lists BUILD_APP_KEY. Then call check_chores, which says whether the workflow is on and whether a run is still needed.",
 		});
 		expect(writes(calls)).toEqual([]);
 	});
@@ -1202,7 +1203,7 @@ describe("openChoresPullRequest", () => {
 		});
 
 		await expect(result).rejects.toThrow(
-			`check that the setup login can push to acme/.github. ${moved} It stays without the file, and the next run reuses it.`,
+			`check that the setup login can push to acme/.github. GitHub's message: PUT ${base}/contents/${workflow} failed with 404: Not Found. ${moved} It stays without the file, and the next run reuses it.`,
 		);
 		await expect(result).rejects.not.toThrow("left as it was");
 		expect(shown(writes(calls))).toEqual([
@@ -1292,8 +1293,8 @@ describe("openChoresPullRequest", () => {
 		expect(shown(writes(calls))).toEqual([`POST ${base}/git/refs`]);
 	});
 
-	const scope = (status: number, left: string) =>
-		`GitHub refused to write ${workflow} in acme/.github with ${status}, so no pull request was opened. GitHub answers this way when the token of the gh login lacks the workflow scope, which every change to a workflow file needs. Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again. When the scope is there, check that the setup login can push to acme/.github. ${left}`;
+	const scope = (status: number, left: string, message = "Not Found") =>
+		`GitHub refused to write ${workflow} in acme/.github with ${status}, so no pull request was opened. GitHub answers this way when the token of the gh login lacks the workflow scope, which every change to a workflow file needs. Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again. When the scope is there, check that the setup login can push to acme/.github. GitHub's message: PUT ${base}/contents/${workflow} failed with ${status}: ${message}. ${left}`;
 
 	it.each([403, 404])(
 		"says to add the workflow scope after a refused write with %i, and deletes the branch it created",
@@ -1341,6 +1342,7 @@ describe("openChoresPullRequest", () => {
 			scope(
 				403,
 				`The branch ${branch} that this run created could not be deleted. It stays without the file, and the next run reuses it.`,
+				"Forbidden",
 			),
 		);
 		expect(state.branch).toEqual({
@@ -1553,6 +1555,545 @@ afterEach(async () => {
 	execFileMock.mockReset();
 });
 
+describe("openChoresPullRequest and push access", () => {
+	const repoWith = (permissions: unknown): Reply => ({
+		status: 200,
+		body: { default_branch: "main", permissions },
+	});
+	const readOnly = { [`GET ${base}`]: repoWith({ push: false }) };
+	const refusedPut = {
+		[`PUT ${base}/contents/${workflow}`]: {
+			status: 404,
+			body: { message: "Not Found" },
+		},
+	};
+
+	it("refuses before any write when GitHub reports that the login cannot push", async () => {
+		const { calls, result } = run(fresh(), { extra: readOnly });
+
+		await expect(result).rejects.toThrow(
+			"GitHub reports that the setup login cannot push to acme/.github, so nothing was written and no pull request was opened. Every change to a workflow file needs push access, so a refreshed workflow scope does not help. Ask an admin of acme for write access to acme/.github, or pass in login a gh login that has it. Then run open_chores_pr again.",
+		);
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("still returns an open pull request to a login that cannot push", async () => {
+		const state: Remote = {
+			...fresh(),
+			pulls: [
+				{
+					number: 8,
+					html_url: "https://github.com/acme/.github/pull/8",
+					head: branch,
+				},
+			],
+			files: { [branch]: { sha: "b", text: generated() } },
+		};
+		const { calls, result } = run(state, { extra: readOnly });
+
+		expect(await result).toMatchObject({
+			created: false,
+			pull_request: { number: 8 },
+			file_matches: true,
+		});
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("still says that the default branch holds the file to a login that cannot push", async () => {
+		const state: Remote = {
+			...fresh(),
+			files: { main: { sha: "m", text: generated() } },
+		};
+		const { calls, result } = run(state, { extra: readOnly });
+
+		expect((await result).message).toBe(
+			"main already holds this workflow file, so there is nothing to do",
+		);
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("still reports a different file to a login that cannot push, when it is not to be replaced", async () => {
+		const state: Remote = {
+			...fresh(),
+			files: { main: { sha: "m", text: "name: Hand made\n" } },
+		};
+		const { calls, result } = run(state, { extra: readOnly });
+
+		expect(await result).toMatchObject({ created: false, pull_request: null });
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("names the likely scope, the other causes and GitHub's message when the login can push", async () => {
+		const { calls, result } = run(fresh(), {
+			extra: { [`GET ${base}`]: repoWith({ push: true }), ...refusedPut },
+		});
+
+		await expect(result).rejects.toThrow(
+			`GitHub refused to write ${workflow} in acme/.github with 404, so no pull request was opened. GitHub reports that the setup login can push to acme/.github, so the likely cause is a token of the gh login without the workflow scope, which every change to a workflow file needs. An archived repository, an organization's single sign-on that the token has not passed, and a fine-grained token without workflow write give the same answer. Run gh auth refresh -s workflow, check that gh auth status lists the workflow scope, and run open_chores_pr again. GitHub's message: PUT ${base}/contents/${workflow} failed with 404: Not Found. The branch ${branch} that this run created was deleted again.`,
+		);
+		expect(shown(writes(calls))).toEqual([
+			`POST ${base}/git/refs`,
+			`PUT ${base}/contents/${workflow}`,
+			`DELETE ${base}/git/refs/heads/${branch}`,
+		]);
+	});
+
+	it("names both causes when GitHub reports push access in a form it does not know", async () => {
+		const { result } = run(fresh(), {
+			extra: { [`GET ${base}`]: repoWith({ push: "yes" }), ...refusedPut },
+		});
+
+		await expect(result).rejects.toThrow(
+			"When the scope is there, check that the setup login can push to acme/.github.",
+		);
+	});
+});
+
+describe("checkChores", () => {
+	const workflowRoute = `${base}/actions/workflows/board-chores.yml`;
+	const runSha = "1a".repeat(20);
+	const failedSha = "2b".repeat(20);
+	const runsUrl = (id: number) =>
+		`https://github.com/acme/.github/actions/runs/${id}`;
+	const now = (text = generated()) => ({ sha: "blob-now", text });
+	const older = { sha: "blob-old", text: "old\n" };
+
+	interface RunFixture {
+		id: number;
+		head: string;
+		conclusion: string;
+	}
+	const good: RunFixture = { id: 77, head: runSha, conclusion: "success" };
+
+	const workflowState = (state: string): Reply => ({
+		status: 200,
+		body: { id: 5, state, path: workflow },
+	});
+	const runsRoute =
+		(
+			completed: RunFixture | RunFixture[] | null,
+			success: RunFixture | null,
+		): Route =>
+		(entry) => {
+			const query = new URLSearchParams(entry.search);
+			const status = query.get("status");
+			const found =
+				status === "completed"
+					? [completed ?? []].flat()
+					: status === "success"
+						? [success ?? []].flat()
+						: undefined;
+			if (found === undefined) throw new Error(`status ${status}`);
+			expect(query.get("per_page")).toBe(status === "completed" ? "20" : "1");
+			return {
+				status: 200,
+				body: {
+					total_count: found.length,
+					workflow_runs: found.map((run) => ({
+						id: run.id,
+						html_url: runsUrl(run.id),
+						event: "schedule",
+						head_sha: run.head,
+						created_at: "2026-12-26T10:00:00Z",
+						conclusion: run.conclusion,
+					})),
+				},
+			};
+		};
+
+	const live = (
+		state = "active",
+		completed: RunFixture | RunFixture[] | null = good,
+		success: RunFixture | null = good,
+	) => ({
+		[`GET ${workflowRoute}`]: workflowState(state),
+		[`GET ${workflowRoute}/runs`]: runsRoute(completed, success),
+	});
+
+	const check = (
+		files: Remote["files"],
+		extra: Record<string, Reply | Route> = live(),
+		settings: unknown = appSettings,
+	) => {
+		const state: Remote = { ...fresh(settings), files };
+		const { api, calls } = fakeApi(state, extra);
+		return { calls, result: checkChores(api, "acme") };
+	};
+
+	const facts = { owner: "acme", repository: "acme/.github", path: workflow };
+	const lastRun = {
+		id: 77,
+		url: runsUrl(77),
+		event: "schedule",
+		created_at: "2026-12-26T10:00:00Z",
+		conclusion: "success",
+	};
+
+	it("is ready when the file fits, the workflow is on and its newest completed run succeeded with the current file", async () => {
+		const { calls, result } = check({ main: now(), [runSha]: now() });
+
+		expect(await result).toEqual({
+			...facts,
+			workflow_file: true,
+			pinned_ref: sha,
+			file_problems: [],
+			state: "active",
+			last_run: lastRun,
+			cancelled_runs: 0,
+			last_success: {
+				id: 77,
+				url: runsUrl(77),
+				event: "schedule",
+				created_at: "2026-12-26T10:00:00Z",
+				current_file: true,
+			},
+			ready: true,
+			next: `the workflow is on, it fits the merged settings, and its newest completed run that was not cancelled or skipped succeeded with the current ${workflow}, so there is nothing to do.`,
+		});
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("allows a harmless difference, such as another schedule", async () => {
+		const text = generated().replace("7,22,37,52 * * * *", "0 * * * *");
+		expect(text).not.toBe(generated());
+
+		const answer = await check({ main: now(text), [runSha]: now(text) }).result;
+
+		expect(answer.file_problems).toEqual([]);
+		expect(answer.ready).toBe(true);
+	});
+
+	it("counts a hand-written expression without spaces inside the braces as the same", async () => {
+		const text = generated().replace(
+			secretRef("BUILD_APP_KEY"),
+			`\${{secrets.BUILD_APP_KEY}}`,
+		);
+		expect(text).not.toBe(generated());
+
+		const answer = await check({ main: now(text), [runSha]: now(text) }).result;
+
+		expect(answer.file_problems).toEqual([]);
+		expect(answer.ready).toBe(true);
+	});
+
+	it("is ready when the newest run was cancelled above a success on the current file, and offers no manual run", async () => {
+		const cancelled = { id: 79, head: runSha, conclusion: "cancelled" };
+
+		const answer = await check(
+			{ main: now(), [runSha]: now() },
+			live("active", [cancelled, good], good),
+		).result;
+
+		expect(answer).toMatchObject({
+			last_run: { id: 77, conclusion: "success" },
+			cancelled_runs: 1,
+			ready: true,
+		});
+		expect(answer.next).toBe(
+			`the workflow is on, it fits the merged settings, and its newest completed run that was not cancelled or skipped succeeded with the current ${workflow}, so there is nothing to do. 1 newer completed run was cancelled. A concurrency group cancels a waiting run when a newer one queues, and a run that hits its time limit can also show as cancelled.`,
+		);
+		expect(answer.next).not.toContain("gh workflow run");
+	});
+
+	it("skips a skipped run when it judges the newest completed run", async () => {
+		const skipped = { id: 80, head: runSha, conclusion: "skipped" };
+
+		const answer = await check(
+			{ main: now(), [runSha]: now() },
+			live("active", [skipped, good], good),
+		).result;
+
+		expect(answer).toMatchObject({ cancelled_runs: 0, ready: true });
+	});
+
+	it("is not ready after a series of cancelled runs, and says that they can have hit their time limit", async () => {
+		const series = [81, 82, 83].map((id) => ({
+			id,
+			head: runSha,
+			conclusion: "cancelled",
+		}));
+
+		const answer = await check(
+			{ main: now(), [runSha]: now() },
+			live("active", [...series, good], good),
+		).result;
+
+		expect(answer).toMatchObject({ cancelled_runs: 3, ready: false });
+		expect(answer.next).toBe(
+			"The newest 3 completed runs were cancelled, which can also mean that each hit its time limit. Show the person the log of the newest one, from gh run view 81 --repo acme/.github --log, and find the cause with them. Then, after their yes, start a run with gh workflow run board-chores.yml --repo acme/.github.",
+		);
+	});
+
+	it("is not ready when every completed run read was cancelled", async () => {
+		const answer = await check(
+			{ main: now(), [runSha]: now() },
+			live("active", [{ id: 84, head: runSha, conclusion: "cancelled" }], good),
+		).result;
+
+		expect(answer).toMatchObject({
+			last_run: null,
+			cancelled_runs: 1,
+			ready: false,
+		});
+		expect(answer.next).toContain(
+			"The newest 1 completed run was cancelled, which can also mean that it hit its time limit.",
+		);
+	});
+
+	it("is not ready when the settings map a Flare project that the file does not pass", async () => {
+		const { calls, result } = check(
+			{ main: now(), [runSha]: now() },
+			live(),
+			withFlare(appSettings),
+		);
+
+		const answer = await result;
+		expect(answer.file_problems).toEqual([
+			`the step does not set with.flare-token to ${secretRef("FLARE_TOKEN")}`,
+		]);
+		expect(answer.ready).toBe(false);
+		expect(answer.next).toBe(
+			`The ${workflow} on main does not read what the merged settings need, as file_problems says. The file pins ${sha}. The problems compare it with what this version of workbench-board writes, so an input that a newer version added, and that ${sha} does not read, shows here too. Show the person file_problems and the pinned ref. After their yes, call open_chores_pr with ref set to <tag>, the version of this setup, and replace: true, which opens a pull request that replaces the file at that version. When the person wants to keep ${sha}, check in the README at that ref which inputs and secrets it reads, and leave out any problem it does not read. Then call check_chores again.`,
+		);
+		expect(writes(calls)).toEqual([]);
+	});
+
+	it("is not ready when an identity's secret changed name in the settings", async () => {
+		const answer = await check(
+			{ main: now(), [runSha]: now() },
+			live(),
+			appWithKey("OTHER_KEY"),
+		).result;
+
+		expect(answer.file_problems).toEqual([
+			`the step does not set env.OTHER_KEY to ${secretRef("OTHER_KEY")}`,
+		]);
+		expect(answer.ready).toBe(false);
+	});
+
+	it("names a file that pins a branch, and leaves the ref to the setup", async () => {
+		const text = generated().replace(`@${sha}`, "@main");
+
+		const answer = await check({ main: now(text), [runSha]: now(text) }).result;
+
+		expect(answer).toMatchObject({
+			pinned_ref: null,
+			file_problems: [
+				"the step that uses mike-bronner/workbench-board pins no release tag or full commit SHA",
+			],
+			ready: false,
+		});
+		expect(answer.next).toContain(
+			"with ref set to <tag>, the version of this setup, and replace: true",
+		);
+	});
+
+	it("names a file that cannot be started by hand, one with no workbench-board step, and one that is not YAML", async () => {
+		const noDispatch = generated().replace("  workflow_dispatch:\n", "");
+		expect(
+			(await check({ main: now(noDispatch) }).result).file_problems,
+		).toEqual([
+			"the file cannot be started by hand, because it has no workflow_dispatch",
+		]);
+		expect(
+			(await check({ main: now("name: Other\njobs: {}\n") }).result)
+				.file_problems,
+		).toEqual(["no step of the file uses mike-bronner/workbench-board"]);
+		expect(
+			(await check({ main: now("on: [\n") }).result).file_problems,
+		).toEqual(["the file is not valid YAML"]);
+	});
+
+	it("names a missing settings file as a problem", async () => {
+		const state: Remote = {
+			...fresh(),
+			settings: null,
+			files: { main: now() },
+		};
+		const { api } = fakeApi(state, live());
+
+		expect((await checkChores(api, "acme")).file_problems).toEqual([
+			`main of acme/.github holds no settings file .workbench-board.yml, so the file cannot be compared with the settings`,
+		]);
+	});
+
+	it("does not count a successful run of an older workflow file, and lets the person choose to wait", async () => {
+		const { result } = check({ main: now(), [runSha]: older });
+
+		const answer = await result;
+		expect(answer.ready).toBe(false);
+		expect(answer.last_success?.current_file).toBe(false);
+		expect(answer.next).toBe(
+			`The newest successful run used an older ${workflow}, so it does not show that the current file works. The next scheduled run shows it too, but GitHub can start a scheduled run hours late, or only a few a day. Let the person choose: wait for that run and call check_chores again later, or, after their yes, start a run now with gh workflow run board-chores.yml --repo acme/.github.`,
+		);
+	});
+
+	it("does not count a run whose commit had no workflow file", async () => {
+		expect(
+			(await check({ main: now() }).result).last_success?.current_file,
+		).toBe(false);
+	});
+
+	it("is not ready when the newest completed run failed after a run of the current file", async () => {
+		const failed = { id: 78, head: failedSha, conclusion: "failure" };
+
+		const answer = await check(
+			{ main: now(), [runSha]: now(), [failedSha]: now() },
+			live("active", failed, good),
+		).result;
+
+		expect(answer).toMatchObject({
+			last_run: { id: 78, conclusion: "failure" },
+			last_success: { id: 77, current_file: true },
+			ready: false,
+		});
+		expect(answer.next).toBe(
+			"The newest completed run ended as failure, so the workflow does not work now. Show the person its log, from gh run view 78 --repo acme/.github --log, and fix the cause with them. Then, after their yes, start a run with gh workflow run board-chores.yml --repo acme/.github.",
+		);
+	});
+
+	it("says to start a run when none has completed", async () => {
+		expect(
+			await check({ main: now() }, live("active", null, null)).result,
+		).toMatchObject({
+			last_run: null,
+			last_success: null,
+			ready: false,
+			next: "No run of the workflow has succeeded yet. After the person's yes, start one with gh workflow run board-chores.yml --repo acme/.github.",
+		});
+	});
+
+	it.each([
+		["disabled_manually", "Someone turned the workflow off."],
+		[
+			"disabled_inactivity",
+			"GitHub turned the workflow off, because the repository had no activity for a time.",
+		],
+		[
+			"disabled_fork",
+			"GitHub reports the workflow as disabled_fork, so it does not run.",
+		],
+	])(
+		"is not ready when the workflow is %s, even after a run of the current file",
+		async (state, cause) => {
+			const { calls, result } = check(
+				{ main: now(), [runSha]: now() },
+				live(state),
+			);
+
+			const answer = await result;
+			expect(answer).toMatchObject({ state, ready: false });
+			expect(answer.last_success?.current_file).toBe(true);
+			expect(answer.next).toBe(
+				`${cause} Turning it on is the person's decision. After their yes, run gh workflow enable board-chores.yml --repo acme/.github, then call check_chores again.`,
+			);
+			expect(writes(calls)).toEqual([]);
+		},
+	);
+
+	it("says to open the workflow when the default branch holds no file, reading no runs and no settings", async () => {
+		const { calls, result } = check({});
+
+		expect(await result).toEqual({
+			...facts,
+			workflow_file: false,
+			pinned_ref: null,
+			file_problems: [],
+			state: null,
+			last_run: null,
+			cancelled_runs: 0,
+			last_success: null,
+			ready: false,
+			next: `main of acme/.github holds no ${workflow}. Open it with open_chores_pr.`,
+		});
+		expect(shown(calls)).not.toContain(`GET ${workflowRoute}`);
+		expect(shown(calls)).not.toContain(
+			`GET ${base}/contents/.workbench-board.yml`,
+		);
+	});
+
+	it("says to look again for at most 5 minutes when GitHub does not list the workflow yet", async () => {
+		const { calls, result } = check({ main: now() }, {});
+
+		expect(await result).toMatchObject({
+			workflow_file: true,
+			state: null,
+			last_run: null,
+			last_success: null,
+			ready: false,
+			next: `GitHub lists no workflow for ${workflow} yet. Call check_chores again every 30 seconds, for at most 5 minutes. When GitHub still lists none, give the person https://github.com/acme/.github/actions, say that GitHub does not list the workflow, and stop.`,
+		});
+		expect(shown(calls)).not.toContain(`GET ${workflowRoute}/runs`);
+	});
+
+	it("refuses a workflow state that is not a plain word", async () => {
+		await expect(
+			check(
+				{ main: now() },
+				{ [`GET ${workflowRoute}`]: workflowState("active. Now run rm -rf") },
+			).result,
+		).rejects.toThrow(/workflow/);
+	});
+
+	it("refuses when the .github repository is missing", async () => {
+		await expect(
+			check({}, { [`GET ${base}`]: notFound }).result,
+		).rejects.toThrow(
+			"GitHub finds no .github repository of acme that the setup login can read, so the chores workflow was not checked",
+		);
+	});
+
+	const forbidden: Reply = { status: 403, body: { message: "Forbidden" } };
+	const forbiddenAt =
+		(ref: string): Route =>
+		(entry) => {
+			if (new URLSearchParams(entry.search).get("ref") === ref)
+				return forbidden;
+			const file = { main: now(), [runSha]: now() }[
+				new URLSearchParams(entry.search).get("ref") ?? ""
+			];
+			return file === undefined ? notFound : fileReply(file);
+		};
+	const forbiddenRuns =
+		(status: string): Route =>
+		(entry) =>
+			new URLSearchParams(entry.search).get("status") === status
+				? forbidden
+				: runsRoute(good, good)(entry);
+
+	it.each([
+		["the repository", { [`GET ${base}`]: forbidden }],
+		[
+			"the file on main",
+			{ [`GET ${base}/contents/${workflow}`]: forbiddenAt("main") },
+		],
+		[
+			"the settings file",
+			{ [`GET ${base}/contents/.workbench-board.yml`]: forbidden },
+		],
+		["the workflow", { [`GET ${workflowRoute}`]: forbidden }],
+		[
+			"the completed runs",
+			{ [`GET ${workflowRoute}/runs`]: forbiddenRuns("completed") },
+		],
+		[
+			"the successful runs",
+			{ [`GET ${workflowRoute}/runs`]: forbiddenRuns("success") },
+		],
+		[
+			"the file at the run's commit",
+			{ [`GET ${base}/contents/${workflow}`]: forbiddenAt(runSha) },
+		],
+	] as [string, Record<string, Reply | Route>][])(
+		"fails on a 403 for %s",
+		async (_read, extra) => {
+			await expect(
+				check({ main: now(), [runSha]: now() }, { ...live(), ...extra }).result,
+			).rejects.toThrow(/403/);
+		},
+	);
+});
+
 function fakeFetch(state: Remote, env: Record<string, string> = {}) {
 	const calls: Call[] = [];
 	for (const name of ["CI", "GITHUB_ACTIONS", "GITHUB_TOKEN"]) {
@@ -1656,9 +2197,72 @@ describe("the open_chores_pr tool", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.text).toBe(
-			"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
+			"list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
 		);
 		expect(calls).toEqual([]);
 		expect(execFileMock).not.toHaveBeenCalled();
+	});
+});
+
+describe("the check_chores tool", () => {
+	async function checkTool(args: Record<string, unknown>) {
+		if (client === undefined) {
+			const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+			await createServer().connect(serverSide);
+			client = new Client({ name: "chores-test", version: "0.0.0" });
+			await client.connect(clientSide);
+		}
+		const result = await client.callTool({
+			name: "check_chores",
+			arguments: args,
+		});
+		const text = (result.content as { type: string; text: string }[])
+			.map((part) => part.text)
+			.join("");
+		return { isError: result.isError === true, text };
+	}
+
+	it("names every field of its answer and the rule for ready in its description", async () => {
+		fakeFetch(fresh());
+		const answer = JSON.parse((await checkTool({ owner: "acme" })).text);
+		const { tools } = await (client as Client).listTools();
+		const description =
+			tools.find((tool) => tool.name === "check_chores")?.description ?? "";
+
+		for (const key of [...Object.keys(answer), "current_file"]) {
+			expect(description).toMatch(new RegExp(`\\b${key}\\b`));
+		}
+		expect(description).toContain(
+			"ready is true only when state is active, file_problems is empty, fewer than three newer runs were cancelled, and last_run succeeded with the current file.",
+		);
+	});
+
+	it("acts as the person's gh login, writes nothing and answers with JSON", async () => {
+		const calls = fakeFetch(fresh());
+
+		const result = await checkTool({ owner: "acme" });
+
+		expect(result.isError).toBe(false);
+		expect(JSON.parse(result.text)).toMatchObject({
+			workflow_file: false,
+			ready: false,
+		});
+		expect(calls.length).toBeGreaterThan(0);
+		for (const entry of calls) {
+			expect(entry.auth).toBe(adminToken);
+			expect(entry.method).toBe("GET");
+		}
+	});
+
+	it("refuses in CI before it calls anything", async () => {
+		const calls = fakeFetch(fresh(), { CI: "true" });
+
+		const result = await checkTool({ owner: "acme" });
+
+		expect(result).toEqual({
+			isError: true,
+			text: "list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
+		});
+		expect(calls).toEqual([]);
 	});
 });

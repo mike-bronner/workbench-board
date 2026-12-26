@@ -19,6 +19,7 @@ const cli = fileURLToPath(new URL(pkg.bin[pkg.name] ?? "", root));
 const tools = [
 	"add_blocked_by",
 	"add_comment",
+	"check_chores",
 	"check_setup",
 	"claim_item",
 	"close_as_duplicate",
@@ -71,6 +72,31 @@ describe("workbench-board CLI over stdio", () => {
 		});
 		expect(connected.getServerCapabilities()?.tools).toBeDefined();
 		expect(toolNames(await connected.listTools())).toEqual(tools);
+	});
+
+	it("serves the setup prompt from the README beside the built CLI", async () => {
+		const connected = await connect({ versionNegotiation: { mode: "legacy" } });
+
+		expect(connected.getServerCapabilities()?.prompts).toBeDefined();
+		expect((await connected.listPrompts()).prompts).toMatchObject([
+			{ name: "setup", arguments: [{ name: "owner", required: false }] },
+		]);
+		const prompt = await connected.getPrompt({
+			name: "setup",
+			arguments: { owner: "acme" },
+		});
+		const [message] = prompt.messages;
+		const readme = readFileSync(new URL("README.md", root), "utf8");
+		const steps = readme.slice(
+			readme.indexOf("### Onboarding steps"),
+			readme.indexOf("\n## Run the server locally"),
+		);
+
+		if (message === undefined) throw new Error("no message");
+		expect(message.role).toBe("user");
+		expect(message.content).toMatchObject({ type: "text" });
+		expect(steps.length).toBeGreaterThan(1000);
+		expect((message.content as { text: string }).text).toContain(steps.trim());
 	});
 
 	it("completes the 2026-07-28 handshake and lists tools", async () => {
