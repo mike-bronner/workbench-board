@@ -75,56 +75,117 @@ export async function tokenFor(
 	return credential(name, output.trim(), "the token gh gave");
 }
 
-function parseKey(text: string): KeyObject | undefined {
+const keyBlock =
+	/^-----BEGIN ((?:RSA )?PRIVATE KEY)-----[ \t]*\r?\n([A-Za-z0-9+/=\s]+)\r?\n-----END \1-----$/;
+
+export function parseKey(text: string): KeyObject | undefined {
 	let pem = text.trim();
 	if (/^(?:[0-9a-f]{2})+$/i.test(pem)) {
 		pem = Buffer.from(pem, "hex").toString("utf8").trim();
 	}
-	pem = pem.replace(/\\n/g, "\n");
+	pem = pem.replace(/\\n/g, "\n").trim();
+	const block = keyBlock.exec(pem);
+	if (block === null) return undefined;
+	const [, label, body = ""] = block;
 	try {
 		const key = createPrivateKey(pem);
-		return key.asymmetricKeyType === "rsa" ? key : undefined;
+		const der = key.export({
+			type: label === "PRIVATE KEY" ? "pkcs8" : "pkcs1",
+			format: "der",
+		});
+		return key.asymmetricKeyType === "rsa" &&
+			der.toString("base64") === body.replace(/\s/g, "")
+			? key
+			: undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-export async function privateKeyFor(
-	name: string,
-	identity: AppIdentity,
-): Promise<KeyObject> {
-	let text: string;
-	let source: string;
-	if (isCI()) {
-		source = `the environment variable ${identity.privateKey.env}`;
-		text = fromEnv(name, identity.privateKey.env);
-	} else {
-		const { service, account } = identity.privateKey.keychain;
-		source = `the Keychain entry with service "${service}" and account "${account}"`;
-		try {
-			text = await run("security", [
-				"find-generic-password",
-				"-s",
-				service,
-				"-a",
-				account,
-				"-w",
-			]);
-		} catch (error) {
-			throw new CredentialError(
-				name,
-				missingTool(error)
-					? "the macOS Keychain is not available on this machine"
-					: `${source} could not be read`,
-			);
-		}
-	}
+function parsedKey(name: string, source: string, text: string): KeyObject {
 	const key = parseKey(text);
 	if (key === undefined) {
 		throw new CredentialError(name, `${source} holds no RSA private key`);
 	}
 	return key;
 }
+
+export const keychainEntry = (service: string, account: string) =>
+	`the Keychain entry with service "${service}" and account "${account}"`;
+
+export class KeychainError extends Error {
+	constructor(readonly reason: "unavailable" | "missing" | "unreadable") {
+		super(`the Keychain read failed (${reason})`);
+		this.name = "KeychainError";
+	}
+}
+
+export async function keychainText(
+	service: string,
+	account: string,
+): Promise<string> {
+	try {
+		return await run("security", [
+			"find-generic-password",
+			"-s",
+			service,
+			"-a",
+			account,
+			"-w",
+		]);
+	} catch (error) {
+		throw new KeychainError(
+			missingTool(error)
+				? "unavailable"
+				: error instanceof CommandError && error.code === "44"
+					? "missing"
+					: "unreadable",
+		);
+	}
+}
+
+export async function keychainKey(
+	name: string,
+	keychain: AppIdentity["privateKey"]["keychain"],
+): Promise<KeyObject> {
+	const source = keychainEntry(keychain.service, keychain.account);
+	let text: string;
+	try {
+		text = await keychainText(keychain.service, keychain.account);
+	} catch (error) {
+		const reason = error instanceof KeychainError ? error.reason : undefined;
+		throw new CredentialError(
+			name,
+			reason === "unavailable"
+				? "the macOS Keychain is not available on this machine"
+				: reason === "missing"
+					? `${source} does not exist`
+					: `${source} could not be read`,
+		);
+	}
+	return parsedKey(name, source, text);
+}
+
+export async function privateKeyFor(
+	name: string,
+	identity: AppIdentity,
+): Promise<KeyObject> {
+	if (!isCI()) return keychainKey(name, identity.privateKey.keychain);
+	const { env } = identity.privateKey;
+	return parsedKey(name, `the environment variable ${env}`, fromEnv(name, env));
+}
+
+export const keySource = (identity: AppIdentity) =>
+	JSON.stringify(
+		isCI()
+			? [identity.appId, "env", identity.privateKey.env]
+			: [
+					identity.appId,
+					"keychain",
+					identity.privateKey.keychain.service,
+					identity.privateKey.keychain.account,
+				],
+	);
 
 export function appJwt(appId: number, key: KeyObject): string {
 	const seconds = Math.floor(Date.now() / 1000);

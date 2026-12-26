@@ -5,6 +5,7 @@ import {
 	type AppIdentity,
 	appJwt,
 	CredentialError,
+	keySource,
 	privateKeyFor,
 	type TokenIdentity,
 	tokenFor,
@@ -119,15 +120,14 @@ export function createGitHubClient(): GitHubClient {
 	}
 
 	async function jwtFor(name: string, identity: AppIdentity): Promise<string> {
-		const keyId = JSON.stringify([isCI(), identity.appId, identity.privateKey]);
-		const key = await remember(keys, keyId, () =>
+		const key = await remember(keys, keySource(identity), () =>
 			privateKeyFor(name, identity),
 		);
 		return appJwt(identity.appId, key);
 	}
 
 	const installationKey = (identity: AppIdentity, owner: string) =>
-		`${identity.appId}:${owner.toLowerCase()}`;
+		`${keySource(identity)}:${owner.toLowerCase()}`;
 
 	function installationFor(
 		name: string,
@@ -191,7 +191,7 @@ export function createGitHubClient(): GitHubClient {
 		id: number,
 	) {
 		return () =>
-			fresh(`app:${identity.appId}:${id}`, async () => {
+			fresh(`app:${keySource(identity)}:${id}`, async () => {
 				const answer = accessToken.safeParse(
 					await mint(name, identity, owner, id),
 				);
@@ -249,7 +249,7 @@ export function createGitHubClient(): GitHubClient {
 
 	function appLogin(name: string, identity: AppIdentity) {
 		return () =>
-			remember(logins, `app:${identity.appId}`, async () => {
+			remember(logins, `app:${keySource(identity)}`, async () => {
 				const answer = appAnswer.safeParse(
 					await send(await jwtFor(name, identity), "GET", "/app"),
 				);

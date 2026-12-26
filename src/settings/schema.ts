@@ -20,6 +20,10 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, {
 });
 const id = z.int().positive();
 
+export const keychainService = "workbench-board";
+export const keychainAccount =
+	/^(?:[a-z0-9](?:[a-z0-9-]{0,38})\/)?[a-z][a-z0-9-]{0,63}$/;
+
 const tokenIdentity = z.strictObject({
 	mode: z.literal("token"),
 	env: envName,
@@ -30,7 +34,15 @@ const appIdentity = z.strictObject({
 	mode: z.literal("app"),
 	appId: id,
 	privateKey: z.strictObject({
-		keychain: z.strictObject({ service: text, account: text }),
+		keychain: z.strictObject({
+			service: z.literal(keychainService, {
+				error: `workbench-board reads App keys only from the Keychain service "${keychainService}". Store the App's key there, as init does, and name that service`,
+			}),
+			account: z.string().regex(keychainAccount, {
+				error:
+					"expected an account such as <owner>/build-app, with the owner in lowercase, or an older shared account such as build-app",
+			}),
+		}),
 		env: envName,
 	}),
 });

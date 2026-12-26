@@ -5815,7 +5815,7 @@ describe("comment, review and field tools", () => {
     appId: 1002
     privateKey:
       keychain:
-        service: probe-service
+        service: workbench-board
         account: probe-account
       env: PROBE_KEY`;
 		const asApp = settingsFile(acmeBoard).replace(
@@ -5847,7 +5847,7 @@ describe("comment, review and field tools", () => {
 			[
 				"a Keychain entry that cannot be read",
 				{ ...local, settings: asApp },
-				["probe-service", "probe-account", "Keychain"],
+				["probe-account", "Keychain"],
 			],
 			[
 				"a key variable that holds no key",

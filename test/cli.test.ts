@@ -163,3 +163,33 @@ describe("workbench-board init", () => {
 		});
 	});
 });
+
+describe("workbench-board check-key", () => {
+	const checkKey = (args: string[]) =>
+		new Promise<{ code: number | null; stdout: string; stderr: string }>(
+			(resolve) => {
+				execFile(
+					process.execPath,
+					[cli, "check-key", ...args],
+					{ env: { PATH: "/nonexistent/workbench-board-tests" } },
+					(error, stdout, stderr) =>
+						resolve({
+							code: error === null ? 0 : (error.code as number),
+							stdout,
+							stderr,
+						}),
+				);
+			},
+		);
+
+	it("forwards its arguments, so valid ones reach the Keychain read", async () => {
+		expect(
+			await checkKey(["--owner", "AcMe", "--account", "acme/review-app"]),
+		).toEqual({
+			code: 1,
+			stdout: "",
+			stderr:
+				'workbench-board check-key: the macOS Keychain is not available on this machine, so the Keychain entry with service "workbench-board" and account "acme/review-app" could not be checked. Run check-key on the Mac that holds the App\'s key. Set no Actions secret from it until check-key passes.\n',
+		});
+	});
+});

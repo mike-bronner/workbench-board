@@ -1,6 +1,6 @@
 import { stringify } from "yaml";
 import { loadSettingsFromGitHub } from "./load.js";
-import type { Settings } from "./schema.js";
+import { keychainService, type Settings } from "./schema.js";
 
 export type IdentityKind = "apps" | "tokens";
 
@@ -111,7 +111,7 @@ export const appIdentity = (owner: string, name: string, appId?: number) => ({
 	appId: appId ?? null,
 	privateKey: {
 		keychain: {
-			service: "workbench-board",
+			service: keychainService,
 			account: `${owner.toLowerCase()}/${name}`,
 		},
 		env: `${name.toUpperCase().replace(/-/g, "_")}_KEY`,
