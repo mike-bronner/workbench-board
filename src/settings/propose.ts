@@ -8,6 +8,7 @@ export interface ProposalBoard {
 	project: number;
 	columns: string[];
 	repos: string[];
+	fields?: FieldMap;
 }
 
 type SettingsAppIdentity = Extract<
@@ -106,6 +107,109 @@ export function mapColumns(columns: string[]) {
 	};
 }
 
+export type FieldMap = Partial<Record<LogicalField, string>>;
+
+type LogicalField = (typeof scoringFields)[number]["logical"];
+
+const scoringFields = [
+	{
+		logical: "priority",
+		type: "NUMBER",
+		names: ["priority", "wsjf", "wsjf score", "priority score"],
+	},
+	{
+		logical: "business_value",
+		type: "SINGLE_SELECT",
+		names: ["business value", "user business value", "value", "bv"],
+	},
+	{
+		logical: "time_criticality",
+		type: "SINGLE_SELECT",
+		names: [
+			"time criticality",
+			"time critical",
+			"time sensitive",
+			"time sensitivity",
+			"urgency",
+			"tc",
+		],
+	},
+	{
+		logical: "risk_reduction",
+		type: "SINGLE_SELECT",
+		names: [
+			"risk reduction",
+			"risk reduction opportunity enablement",
+			"risk reduction and opportunity enablement",
+			"rr oe",
+			"rroe",
+			"rr",
+		],
+	},
+	{
+		logical: "job_size",
+		type: "SINGLE_SELECT",
+		names: ["job size", "size", "effort", "complexity", "js"],
+	},
+] as const;
+
+const defaultPriorityField = "Priority";
+
+export function mapFields(fields: { name: string; type: string }[]) {
+	const map: FieldMap = {};
+	const ambiguous: { logical: LogicalField; names: string[] }[] = [];
+	const wrongType: {
+		logical: LogicalField;
+		name: string;
+		type: string;
+		used?: string;
+	}[] = [];
+	const unrecognised: LogicalField[] = [];
+	const matched = new Set<string>();
+	let priorityFound = false;
+	for (const { logical, type, names } of scoringFields) {
+		const found = fields.filter((field) =>
+			(names as readonly string[]).includes(normal(field.name)),
+		);
+		for (const field of found) matched.add(field.name);
+		const writable = found.filter((field) => field.type === type);
+		const [only] = writable;
+		if (writable.length > 1) {
+			ambiguous.push({ logical, names: writable.map((field) => field.name) });
+		} else if (only !== undefined && only.name !== defaultPriorityField) {
+			map[logical] = only.name;
+		}
+		const used = writable.length === 1 ? only?.name : undefined;
+		for (const field of found.filter((entry) => entry.type !== type)) {
+			wrongType.push({
+				logical,
+				...field,
+				...(used === undefined ? {} : { used }),
+			});
+		}
+		if (logical === "priority") priorityFound = writable.length > 0;
+		else if (found.length === 0) unrecognised.push(logical);
+	}
+	const others = (type: string, skipped: string[]) =>
+		fields
+			.filter(
+				(field) =>
+					field.type === type &&
+					!matched.has(field.name) &&
+					!skipped.includes(field.name.toLowerCase()),
+			)
+			.map((field) => field.name);
+	return {
+		fields: Object.keys(map).length > 0 ? map : undefined,
+		ambiguous,
+		wrongType,
+		unrecognised,
+		candidatesFound: matched.size > 0,
+		otherSingleSelects: others("SINGLE_SELECT", ["status"]),
+		otherNumbers: priorityFound ? [] : others("NUMBER", ["estimate"]),
+	};
+}
+
 export const appIdentity = (owner: string, name: string, appId?: number) => ({
 	mode: "app",
 	appId: appId ?? null,
@@ -171,12 +275,13 @@ export function buildProposal(input: ProposalInput) {
 	const { build, review, identities } = identitiesFor(input);
 	return {
 		proposal: {
-			boards: input.boards.map(({ project, columns, repos }) => ({
+			boards: input.boards.map(({ project, columns, repos, fields }) => ({
 				owner: input.owner,
 				ownerType: input.ownerType,
 				project,
 				repos,
 				statuses: mapColumns(columns).statuses,
+				...(fields === undefined ? {} : { fields }),
 			})),
 			identities,
 			roles: {
