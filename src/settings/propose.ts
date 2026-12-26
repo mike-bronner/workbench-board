@@ -1,6 +1,7 @@
 import { stringify } from "yaml";
 import { loadSettingsFromGitHub } from "./load.js";
 import { keychainService, type Settings } from "./schema.js";
+import { teamRoles } from "./team.js";
 
 export type IdentityKind = "apps" | "tokens";
 
@@ -284,40 +285,16 @@ export function buildProposal(input: ProposalInput) {
 				...(fields === undefined ? {} : { fields }),
 			})),
 			identities,
-			roles: {
-				lestrade: {
-					kind: "triage",
-					identity: build,
-					transitions: [
-						{ from: "triage", to: "backlog" },
-						{ from: "triage", to: "escalated" },
-					],
-				},
-				watson: {
-					kind: "build",
-					identity: build,
-					lane: ["ready", "development"],
-					transitions: [
-						{ from: "ready", to: "development" },
-						{ from: "development", to: "review" },
-						{ from: "development", to: "triage" },
-						{ from: "approved", to: "review" },
-						{ from: "ready", to: "escalated" },
-						{ from: "development", to: "escalated" },
-						{ from: "review", to: "escalated" },
-						{ from: "approved", to: "escalated" },
-					],
-				},
-				holmes: {
-					kind: "review",
-					identity: review,
-					transitions: [
-						{ from: "review", to: "approved" },
-						{ from: "review", to: "development" },
-						{ from: "review", to: "escalated" },
-					],
-				},
-			},
+			roles: Object.fromEntries(
+				Object.entries(teamRoles).map(([name, { kind, ...rest }]) => [
+					name,
+					{
+						kind,
+						identity: kind === "review" ? review : build,
+						...structuredClone(rest),
+					},
+				]),
+			),
 			claims: {
 				byField: "Claimed by",
 				atField: "Claimed at",

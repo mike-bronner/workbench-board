@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createBoardRegistry } from "./board/registry.js";
 import { createGitHubClient } from "./github/client.js";
+import { registerSetupPrompt } from "./prompts/setup.js";
 import { registerCriteriaTools } from "./tools/criteria.js";
 import { registerIssueTools } from "./tools/issues.js";
 import { registerPickTools } from "./tools/pick.js";
@@ -17,7 +18,7 @@ const { name, version } = JSON.parse(
 export function createServer(): McpServer {
 	const server = new McpServer(
 		{ name, version },
-		{ capabilities: { tools: {} } },
+		{ capabilities: { tools: {}, prompts: {} } },
 	);
 	const client = createGitHubClient();
 	const context = { client, registry: createBoardRegistry(client) };
@@ -28,5 +29,6 @@ export function createServer(): McpServer {
 	registerPickTools(server, context);
 	registerSetupTools(server, context);
 	registerSettingsTools(server, context);
+	registerSetupPrompt(server);
 	return server;
 }

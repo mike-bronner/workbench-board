@@ -7,7 +7,10 @@ import { GitHubError } from "../github/http.js";
 import { settingsPath, settingsRepo } from "./load.js";
 import type { Settings } from "./schema.js";
 
-const repoAnswer = z.object({ default_branch: z.string().min(1) });
+const repoAnswer = z.object({
+	default_branch: z.string().min(1),
+	permissions: z.object({ push: z.boolean() }).optional().catch(undefined),
+});
 const refAnswer = z.object({ object: z.object({ sha: z.string().min(1) }) });
 const fileAnswer = z.object({
 	type: z.literal("file"),
@@ -74,7 +77,12 @@ export async function fileBranch(
 	if (repository === null) {
 		throw new BoardError(missingRepo(owner, github.identity, tool));
 	}
-	const main = parsed(repoAnswer, repository, "repository").default_branch;
+	const { default_branch: main, permissions } = parsed(
+		repoAnswer,
+		repository,
+		"repository",
+	);
+	const push = permissions?.push ?? null;
 	if (same(branch, main)) {
 		throw new BoardError(
 			`the default branch of ${owner}/${settingsRepo} has the name of the ${kind} branch, so no pull request was opened`,
@@ -192,7 +200,7 @@ export async function fileBranch(
 		return { created: true as const, pull_request: pullOf(pull) };
 	};
 
-	return { base, main, openPull, readFile, headSha, open };
+	return { base, main, push, openPull, readFile, headSha, open };
 }
 
 function describe(settings: Settings, owner: string, replaced: string | null) {

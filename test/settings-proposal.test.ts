@@ -2820,7 +2820,7 @@ describe("settings tools in CI", () => {
 
 				expect(result.isError).toBe(true);
 				expect(result.text).toBe(
-					"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
+					"list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.",
 				);
 				expect(calls).toEqual([]);
 				expect(commands).toEqual([]);

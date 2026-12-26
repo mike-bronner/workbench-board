@@ -4,7 +4,10 @@ import { BoardError, fieldsOf, laneOf, same } from "../board/model.js";
 import { type BoardSurvey, listBoards, surveyBoard } from "../board/survey.js";
 import { githubFileReader } from "../github/file-reader.js";
 import { GitHubError } from "../github/http.js";
-import { openChoresPullRequest } from "../settings/chores-workflow.js";
+import {
+	checkChores,
+	openChoresPullRequest,
+} from "../settings/chores-workflow.js";
 import {
 	loadSettingsFromGitHub,
 	SettingsError,
@@ -26,7 +29,7 @@ import { answer, safeMessage } from "./respond.js";
 import { loginInput, setupApi } from "./setup.js";
 
 const ciRefusal =
-	"list_boards, propose_settings, open_settings_pr and open_chores_pr act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
+	"list_boards, propose_settings, open_settings_pr, open_chores_pr and check_chores act as the person who runs them, through their own gh login, so they do not run in CI. Run them on your own machine.";
 
 const owner = login.describe(
 	`The board owner's GitHub login. Its settings go to <owner>/${settingsRepo}.`,
@@ -119,6 +122,8 @@ const choresInput = z.object({
 		),
 	login: loginInput,
 });
+
+const checkChoresInput = z.object({ owner, login: loginInput });
 
 const nextStep =
 	"Show the proposal to the person. Pass an edited proposal back to check it. Once they accept it and no input is needed, pass it to open_settings_pr.";
@@ -725,6 +730,13 @@ async function openChoresPr(
 	);
 }
 
+async function checkChoresTool(
+	{ client }: ToolContext,
+	input: z.output<typeof checkChoresInput>,
+) {
+	return checkChores(setupApi(client, input.login, ciRefusal), input.owner);
+}
+
 export function registerSettingsTools(server: McpServer, context: ToolContext) {
 	server.registerTool(
 		"list_boards",
@@ -775,5 +787,15 @@ export function registerSettingsTools(server: McpServer, context: ToolContext) {
 			},
 		},
 		answer((input) => openChoresPr(context, input)),
+	);
+	server.registerTool(
+		"check_chores",
+		{
+			description:
+				"Check the board chores workflow, .github/workflows/board-chores.yml, in the owner's .github repository, changing nothing. owner, repository and path name it. workflow_file says whether the default branch holds the file. pinned_ref is the workbench-board ref the file pins, and file_problems names what the file lacks against the merged settings, compared with what this version writes. state is GitHub's state of the workflow, such as active or turned off. last_run is the newest completed run that was neither cancelled nor skipped, and cancelled_runs counts the newer cancelled runs. last_success is the newest successful run, and its current_file says whether it used the current file. ready is true only when state is active, file_problems is empty, fewer than three newer runs were cancelled, and last_run succeeded with the current file. next names the next step. Acts as your gh login, so it does not run in CI.",
+			inputSchema: checkChoresInput,
+			annotations: { readOnlyHint: true, openWorldHint: true },
+		},
+		answer((input) => checkChoresTool(context, input)),
 	);
 }
