@@ -617,6 +617,67 @@ describe("parseSettings with identities", () => {
 		expect(problems).toHaveLength(3);
 	});
 
+	it.each([
+		["another service", "gh:github.com"],
+		["the service in another case", "Workbench-Board"],
+	])(
+		"refuses a Keychain entry with %s, naming the cause and the next step",
+		(_, service) => {
+			const error = errorOf(
+				edited((doc) => {
+					doc.setIn(
+						["identities", "build-app", "privateKey", "keychain", "service"],
+						service,
+					);
+				}),
+			);
+
+			expect(error.problems).toEqual([
+				'identities.build-app.privateKey.keychain.service: workbench-board reads App keys only from the Keychain service "workbench-board". Store the App\'s key there, as init does, and name that service',
+			]);
+			expect(error.message).not.toContain(service);
+		},
+	);
+
+	it.each([
+		["an older shared account", "build-app"],
+		["an owner's own account", "acme/build-app"],
+	])("accepts %s under the workbench-board service", (_, account) => {
+		const settings = parseSettings(
+			edited((doc) => {
+				doc.setIn(
+					["identities", "build-app", "privateKey", "keychain", "account"],
+					account,
+				);
+			}),
+		);
+
+		expect(settings.identities["build-app"]).toMatchObject({
+			privateKey: { keychain: { service: "workbench-board", account } },
+		});
+	});
+
+	it.each([
+		["a shell command", "build-app; true"],
+		["an owner in uppercase", "Acme/build-app"],
+		["a second slash", "acme/x/build-app"],
+		["a space", "build app"],
+		["a trailing slash", "acme/"],
+	])("refuses an account with %s", (_, account) => {
+		expect(
+			problemsOf(
+				edited((doc) => {
+					doc.setIn(
+						["identities", "build-app", "privateKey", "keychain", "account"],
+						account,
+					);
+				}),
+			),
+		).toEqual([
+			"identities.build-app.privateKey.keychain.account: expected an account such as <owner>/build-app, with the owner in lowercase, or an older shared account such as build-app",
+		]);
+	});
+
 	it("refuses a role whose identity names an object built-in", () => {
 		expect(
 			problemsOf(
@@ -1096,6 +1157,43 @@ describe("loadSettingsFromGitHub", () => {
 				"boards[1].owner: the board must belong to acme, whose .github repository holds this file",
 				"boards[1].repos[0]: the repository must belong to acme, whose .github repository holds this file",
 			],
+		});
+	});
+
+	it("refuses a Keychain account that names another owner, and takes the owner's own and the shared ones", async () => {
+		const accounts = (build: string, review: string) =>
+			edited((doc) => {
+				doc.deleteIn(["boards", 1]);
+				doc.setIn(
+					["identities", "build-app", "privateKey", "keychain", "account"],
+					build,
+				);
+				doc.setIn(
+					["identities", "review-app", "privateKey", "keychain", "account"],
+					review,
+				);
+			});
+		const { reader } = readerOf({
+			"acme/.github/.workbench-board.yml": accounts(
+				"globex/build-app",
+				"acme/review-app",
+			),
+			"ACME/.github/.workbench-board.yml": accounts(
+				"acme/build-app",
+				"review-app",
+			),
+		});
+
+		await expect(loadSettingsFromGitHub("acme", reader)).rejects.toMatchObject({
+			problems: [
+				"identities.build-app.privateKey.keychain.account: an account that names an owner must name acme, whose .github repository holds this file, because another owner's Keychain entry holds that owner's App key. Use acme/<App name>, as init stores it",
+			],
+		});
+		expect(
+			(await loadSettingsFromGitHub("ACME", reader))?.identities,
+		).toMatchObject({
+			"build-app": { privateKey: { keychain: { account: "acme/build-app" } } },
+			"review-app": { privateKey: { keychain: { account: "review-app" } } },
 		});
 	});
 

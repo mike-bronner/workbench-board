@@ -397,7 +397,7 @@ describe("init creates an App through the manifest flow", () => {
 		expect(keychain.get("workbench-board/acme/review-app")).toBe(hex);
 		expect(runs.some((run) => run.command === "gh")).toBe(false);
 		expect(printed()).toContain(
-			"No Actions secret was set. To set REVIEW_APP_KEY later without printing the key, run: security find-generic-password -s workbench-board -a acme/review-app -w | gh secret set REVIEW_APP_KEY --repo <owner>/<repo>",
+			'No Actions secret was set. To set REVIEW_APP_KEY later without printing the key, replace <tag> with the workbench-board tag that ran this init and <owner>/<repo> with the repository, then run: npx -y "github:mike-bronner/workbench-board#<tag>" check-key --owner acme --account acme/review-app && security find-generic-password -s workbench-board -a acme/review-app -w | gh secret set REVIEW_APP_KEY --repo <owner>/<repo>',
 		);
 		expectNoKey(runs, calls);
 	});
@@ -420,7 +420,7 @@ describe("init creates an App through the manifest flow", () => {
 		expect(keychain.get("workbench-board/build-app")).toBe("0a0a");
 		expect(keychain.get("workbench-board/globex/build-app")).toBe("0b0b");
 		expect(printed()).toContain(
-			"No Actions secret was set. To set BUILD_APP_KEY later without printing the key, run: security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo <owner>/<repo>",
+			'No Actions secret was set. To set BUILD_APP_KEY later without printing the key, replace <tag> with the workbench-board tag that ran this init and <owner>/<repo> with the repository, then run: npx -y "github:mike-bronner/workbench-board#<tag>" check-key --owner AcMe --account acme/build-app && security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo <owner>/<repo>',
 		);
 		expectNoKey(runs, calls);
 	});
@@ -796,7 +796,7 @@ describe("init after GitHub answers", () => {
 
 		expect(await result).toBe(1);
 		expect(printed()).toContain(
-			"The Actions secret BUILD_APP_KEY could not be set for the repository acme/api. To set it later without printing the key, run: security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo acme/api",
+			'The Actions secret BUILD_APP_KEY could not be set for the repository acme/api. To set it later without printing the key, replace <tag> with the workbench-board tag that ran this init, then run: npx -y "github:mike-bronner/workbench-board#<tag>" check-key --owner acme --account acme/build-app && security find-generic-password -s workbench-board -a acme/build-app -w | gh secret set BUILD_APP_KEY --repo acme/api',
 		);
 		expect(printed()).toContain(
 			"Set the Actions secret BUILD_APP_KEY for the repository acme/web.",

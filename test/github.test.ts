@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { generateKeyPairSync, verify } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
@@ -168,6 +168,15 @@ function fake(
 
 function authOf(call: Call | undefined): string | undefined {
 	return call?.headers.authorization?.replace(/^Bearer /, "");
+}
+
+function unpaddedPem(): string {
+	for (;;) {
+		const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+		if (key.export({ type: "pkcs1", format: "der" }).length % 3 === 0) {
+			return key.export({ type: "pkcs1", format: "pem" }).toString();
+		}
+	}
 }
 
 function jwtClaims(jwt: string, publicKey = keys.publicKey) {
@@ -519,6 +528,10 @@ describe("an App identity", () => {
 	it.each([
 		[
 			exitCode(44),
+			'build-app: the Keychain entry with service "workbench-board" and account "build-app" does not exist',
+		],
+		[
+			exitCode(51),
 			'build-app: the Keychain entry with service "workbench-board" and account "build-app" could not be read',
 		],
 		[
@@ -535,6 +548,93 @@ describe("an App identity", () => {
 		);
 
 		expect(error.message).toBe(message);
+		expect(calls).toEqual([]);
+	});
+
+	const pkcs8 = keys.privateKey
+		.export({ type: "pkcs8", format: "pem" })
+		.toString();
+	const hexOf = (text: string) => Buffer.from(text, "utf8").toString("hex");
+	const unpadded = unpaddedPem();
+	const hexLineBeforeEnd = unpadded.replace(
+		"\n-----END",
+		`\n${"0a1b2c3d4e".repeat(4)}\n-----END`,
+	);
+
+	it("builds the hex line rows on a key with no base64 padding, so Node accepts the altered block", () => {
+		const body = unpadded.split("\n").slice(1, -2).join("");
+
+		expect(body).not.toContain("=");
+		expect(createPrivateKey(unpadded).asymmetricKeyType).toBe("rsa");
+		expect(createPrivateKey(hexLineBeforeEnd).asymmetricKeyType).toBe("rsa");
+	});
+
+	it.each([
+		["PKCS#1 PEM text", pem],
+		["PKCS#8 PEM text", pkcs8],
+		["hex-encoded PEM text, as init stores it", hexOf(pem)],
+		["PEM text with literal \\n line breaks", pem.replace(/\n/g, "\\n")],
+		[
+			"PEM text with CRLF line breaks and whitespace around",
+			`\n  ${pem.replace(/\n/g, "\r\n")}  \n`,
+		],
+		[
+			"PEM text with spaces and tabs after the armor lines",
+			pem
+				.replace("KEY-----\n", "KEY----- \t\n")
+				.replace(/-----\n?$/, "-----  \t"),
+		],
+	])("signs with a key in CI given as %s", async (_, value) => {
+		const { calls } = fake({
+			env: { CI: "true", BUILD_APP_KEY: value },
+			routes: appRoutes({ acme: 42 }),
+		});
+
+		await createGitHubClient().forRole(settings, "watson", "acme");
+
+		expect(jwtClaims(authOf(calls[0]) ?? "").signed).toBe(true);
+	});
+
+	it.each([
+		["text before the key", `note: build\n${pem}`],
+		["text after the key", `${pem}\nghp_${"Q7".repeat(18)}`],
+		["a hex line before the END line", hexLineBeforeEnd],
+		["a hex line before the END line, hex-encoded", hexOf(hexLineBeforeEnd)],
+		["two keys", `${pem}\n${otherPem}`],
+		["text before the key, hex-encoded", hexOf(`note: build\n${pem}`)],
+		["text after the key, hex-encoded", hexOf(`${pem}trailing`)],
+	])("refuses a value with %s, without repeating it", async (_, value) => {
+		const { calls, runs } = fake({
+			env: { CI: "true", BUILD_APP_KEY: value },
+			commands: { [keychainCommand("build-app")]: value },
+		});
+
+		const error = await caught(
+			createGitHubClient().forRole(settings, "watson", "acme"),
+		);
+		vi.stubEnv("CI", undefined);
+		const local = await caught(
+			createGitHubClient().forRole(settings, "watson", "acme"),
+		);
+
+		expect(error.message).toBe(
+			"build-app: the environment variable BUILD_APP_KEY holds no RSA private key",
+		);
+		expect(local.message).toBe(
+			'build-app: the Keychain entry with service "workbench-board" and account "build-app" holds no RSA private key',
+		);
+		for (const failure of [error, local]) {
+			expectHidden(
+				failure,
+				pemBody,
+				"note: build",
+				"trailing",
+				"Q7Q7Q7",
+				"0a1b2c3d4e",
+				unpadded.split("\n")[1] ?? "",
+			);
+		}
+		expect(runs).toEqual([keychainCommand("build-app")]);
 		expect(calls).toEqual([]);
 	});
 
@@ -1641,6 +1741,213 @@ describe("the acting login", () => {
 			);
 		},
 	);
+});
+
+describe("two App identities that share an App id", () => {
+	const sharedId = parseSettings(
+		acmeOnly.replace("appId: 1003", "appId: 1002"),
+	);
+	const sharedSource = parseSettings(
+		acmeOnly
+			.replace("appId: 1003", "appId: 1002")
+			.replace("account: review-app", "account: build-app")
+			.replace("env: REVIEW_APP_KEY", "env: BUILD_APP_KEY"),
+	);
+	const good = { identity: "build-app", role: "watson" };
+	const bad = { identity: "review-app", role: "holmes" };
+	type Side = typeof good;
+	type Client = ReturnType<typeof createGitHubClient>;
+
+	const surfaces: [string, (client: Client, side: Side) => Promise<unknown>][] =
+		[
+			[
+				"a role's calls",
+				async (client, side) =>
+					(await client.forRole(sharedId, side.role, "acme")).rest(
+						"GET",
+						"/repos/acme/api",
+					),
+			],
+			["the login", (client, side) => client.loginOf(sharedId, side.identity)],
+			[
+				"the installation check",
+				(client, side) => client.appInstalled(sharedId, side.identity, "acme"),
+			],
+		];
+	const entries: [string, Record<string, string | Failure>, string][] = [
+		[
+			"does not exist",
+			{ [keychainCommand("review-app")]: exitCode(44) },
+			"does not exist",
+		],
+		[
+			"cannot be read",
+			{ [keychainCommand("review-app")]: exitCode(51) },
+			"could not be read",
+		],
+		[
+			"holds no private key",
+			{ [keychainCommand("review-app")]: "not a key\n" },
+			"holds no RSA private key",
+		],
+	];
+	const cases = surfaces.flatMap(([surface, reach]) =>
+		entries.flatMap(([entry, commands, cause]) =>
+			(["after", "before"] as const).map(
+				(order) => [surface, entry, order, reach, commands, cause] as const,
+			),
+		),
+	);
+
+	it.each(cases)(
+		"refuses %s for the identity whose entry %s, %s the other resolves",
+		async (_, _entry, order, reach, commands, cause) => {
+			const routes = appRoutes({ acme: 42 });
+			routes["GET /app"] = appSlugRoute({ 1002: "acme-build" });
+			const { runs } = fake({
+				commands: { [keychainCommand("build-app")]: pem, ...commands },
+				routes,
+			});
+			const client = createGitHubClient();
+
+			const first = order === "after" ? good : bad;
+			const second = order === "after" ? bad : good;
+			const outcomes = [];
+			for (const side of [first, second, bad]) {
+				outcomes.push(
+					await reach(client, side).then(
+						() => "resolves",
+						(error: unknown) => error,
+					),
+				);
+			}
+
+			const failures = outcomes.filter((outcome) => outcome !== "resolves");
+			expect(outcomes.filter((outcome) => outcome === "resolves")).toHaveLength(
+				1,
+			);
+			expect(failures).toHaveLength(2);
+			for (const error of failures) {
+				expect(error).toMatchObject({
+					name: "CredentialError",
+					identity: "review-app",
+					message: `review-app: the Keychain entry with service "workbench-board" and account "review-app" ${cause}`,
+				});
+				expectHidden(error, pemBody);
+			}
+			expect(
+				runs.filter((run) => run === keychainCommand("review-app")),
+			).toEqual([keychainCommand("review-app"), keychainCommand("review-app")]);
+		},
+	);
+
+	it("names the role whose identity's key is not there", async () => {
+		fake({
+			commands: { [keychainCommand("build-app")]: pem },
+			routes: appRoutes({ acme: 42 }),
+		});
+		const client = createGitHubClient();
+		await (await client.forRole(sharedId, "watson", "acme")).rest(
+			"GET",
+			"/repos/acme/api",
+		);
+
+		const error = await caught(client.forRole(sharedId, "holmes", "acme"));
+
+		expect(error).toMatchObject({ identity: "review-app", role: "holmes" });
+	});
+
+	it("refuses in CI the identity whose environment variable is not set, after the other resolved", async () => {
+		const { calls, runs } = fake({
+			env: { CI: "true", BUILD_APP_KEY: pem },
+			routes: appRoutes({ acme: 42 }),
+		});
+		const client = createGitHubClient();
+		await (await client.forRole(sharedId, "watson", "acme")).rest(
+			"GET",
+			"/repos/acme/api",
+		);
+
+		const error = await caught(client.forRole(sharedId, "holmes", "acme"));
+
+		expect(error).toMatchObject({
+			identity: "review-app",
+			role: "holmes",
+			message: "review-app: the environment variable REVIEW_APP_KEY is not set",
+		});
+		expect(runs).toEqual([]);
+		expect(calls.map(signedIn)).toEqual([
+			"GET /orgs/acme/installation",
+			"POST /app/installations/42/access_tokens",
+			"GET /repos/acme/api",
+		]);
+	});
+
+	it("reuses one key, installation, token and login for identities that share the App id and the key source", async () => {
+		const token = installationToken("shared");
+		const routes = appRoutes({ acme: 42 }, { 42: token });
+		routes["GET /app"] = appSlugRoute({ 1002: "acme-build" });
+		const { calls, runs } = fake({
+			commands: { [keychainCommand("build-app")]: pem },
+			routes,
+		});
+		const client = createGitHubClient();
+
+		const logins = [];
+		for (const role of ["watson", "holmes"]) {
+			const github = await client.forRole(sharedSource, role, "acme");
+			await github.rest("GET", "/repos/acme/api");
+			logins.push(await github.login());
+		}
+		const installed = [
+			await client.appInstalled(sharedSource, "build-app", "acme"),
+			await client.appInstalled(sharedSource, "review-app", "acme"),
+		];
+
+		expect(logins).toEqual(["acme-build[bot]", "acme-build[bot]"]);
+		expect(installed).toEqual([true, true]);
+		expect(runs).toEqual([keychainCommand("build-app")]);
+		expect(calls.map(signedIn)).toEqual([
+			"GET /orgs/acme/installation",
+			"POST /app/installations/42/access_tokens",
+			"GET /repos/acme/api",
+			"GET /app",
+			"GET /repos/acme/api",
+		]);
+		expect(
+			calls
+				.filter((call) => call.path === "/repos/acme/api")
+				.map((call) => authOf(call)),
+		).toEqual([token, token]);
+	});
+
+	it("shares in CI between identities that read one environment variable, whatever Keychain entry they name", async () => {
+		const ciShared = parseSettings(
+			acmeOnly
+				.replace("appId: 1003", "appId: 1002")
+				.replace("env: REVIEW_APP_KEY", "env: BUILD_APP_KEY"),
+		);
+		const { calls, runs } = fake({
+			env: { CI: "true", BUILD_APP_KEY: pem },
+			routes: appRoutes({ acme: 42 }),
+		});
+		const client = createGitHubClient();
+
+		for (const role of ["watson", "holmes"]) {
+			await (await client.forRole(ciShared, role, "acme")).rest(
+				"GET",
+				"/repos/acme/api",
+			);
+		}
+
+		expect(runs).toEqual([]);
+		expect(calls.map(signedIn)).toEqual([
+			"GET /orgs/acme/installation",
+			"POST /app/installations/42/access_tokens",
+			"GET /repos/acme/api",
+			"GET /repos/acme/api",
+		]);
+	});
 });
 
 describe("comments and reviews", () => {

@@ -229,7 +229,7 @@ async function setSecrets(
 ): Promise<boolean> {
 	if (targets.length === 0) {
 		say(
-			`No Actions secret was set. To set ${variable} later without printing the key, run: ${readKey} | gh secret set ${variable} --repo <owner>/<repo>`,
+			`No Actions secret was set. To set ${variable} later without printing the key, replace <tag> with the workbench-board tag that ran this init and <owner>/<repo> with the repository, then run: ${readKey} | gh secret set ${variable} --repo <owner>/<repo>`,
 		);
 		return true;
 	}
@@ -241,7 +241,7 @@ async function setSecrets(
 		} catch {
 			ok = false;
 			warn(
-				`The Actions secret ${variable} could not be set for ${target.label}. To set it later without printing the key, run: ${readKey} | gh secret set ${variable} ${target.args.join(" ")}`,
+				`The Actions secret ${variable} could not be set for ${target.label}. To set it later without printing the key, replace <tag> with the workbench-board tag that ran this init, then run: ${readKey} | gh secret set ${variable} ${target.args.join(" ")}`,
 			);
 		}
 	}
@@ -258,7 +258,7 @@ async function createApp(
 		`${settings.kind}-app`,
 	).privateKey;
 	const { service, account } = keychain;
-	const readKey = `security find-generic-password -s ${service} -a ${account} -w`;
+	const readKey = `npx -y "github:mike-bronner/workbench-board#<tag>" check-key --owner ${settings.org} --account ${account} && security find-generic-password -s ${service} -a ${account} -w`;
 	const state = randomBytes(32).toString("hex");
 
 	const waiting = created(listener, settings, state);

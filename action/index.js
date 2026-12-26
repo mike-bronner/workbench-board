@@ -5616,6 +5616,7 @@ const login = string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/, { error: "ex
 const repo = string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/, { error: "expected a repository as owner/name" });
 const envName = string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, { error: "expected an environment variable name" });
 const id = int().positive();
+const keychainService = "workbench-board";
 const identity = discriminatedUnion("mode", [strictObject({
 	mode: literal("token"),
 	env: envName,
@@ -5625,8 +5626,8 @@ const identity = discriminatedUnion("mode", [strictObject({
 	appId: id,
 	privateKey: strictObject({
 		keychain: strictObject({
-			service: text,
-			account: text
+			service: literal(keychainService, { error: `workbench-board reads App keys only from the Keychain service "${keychainService}". Store the App's key there, as init does, and name that service` }),
+			account: string().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,38})\/)?[a-z][a-z0-9-]{0,63}$/, { error: "expected an account such as <owner>/build-app, with the owner in lowercase, or an older shared account such as build-app" })
 		}),
 		env: envName
 	})
@@ -5966,43 +5967,79 @@ async function tokenFor(name, identity) {
 	}
 	return credential(name, output.trim(), "the token gh gave");
 }
+const keyBlock = /^-----BEGIN ((?:RSA )?PRIVATE KEY)-----[ \t]*\r?\n([A-Za-z0-9+/=\s]+)\r?\n-----END \1-----$/;
 function parseKey(text) {
 	let pem = text.trim();
 	if (/^(?:[0-9a-f]{2})+$/i.test(pem)) pem = Buffer.from(pem, "hex").toString("utf8").trim();
-	pem = pem.replace(/\\n/g, "\n");
+	pem = pem.replace(/\\n/g, "\n").trim();
+	const block = keyBlock.exec(pem);
+	if (block === null) return void 0;
+	const [, label, body = ""] = block;
 	try {
 		const key = createPrivateKey(pem);
-		return key.asymmetricKeyType === "rsa" ? key : void 0;
+		const der = key.export({
+			type: label === "PRIVATE KEY" ? "pkcs8" : "pkcs1",
+			format: "der"
+		});
+		return key.asymmetricKeyType === "rsa" && der.toString("base64") === body.replace(/\s/g, "") ? key : void 0;
 	} catch {
 		return;
 	}
 }
-async function privateKeyFor(name, identity) {
-	let text;
-	let source;
-	if (isCI()) {
-		source = `the environment variable ${identity.privateKey.env}`;
-		text = fromEnv(name, identity.privateKey.env);
-	} else {
-		const { service, account } = identity.privateKey.keychain;
-		source = `the Keychain entry with service "${service}" and account "${account}"`;
-		try {
-			text = await run("security", [
-				"find-generic-password",
-				"-s",
-				service,
-				"-a",
-				account,
-				"-w"
-			]);
-		} catch (error) {
-			throw new CredentialError(name, missingTool(error) ? "the macOS Keychain is not available on this machine" : `${source} could not be read`);
-		}
-	}
+function parsedKey(name, source, text) {
 	const key = parseKey(text);
 	if (key === void 0) throw new CredentialError(name, `${source} holds no RSA private key`);
 	return key;
 }
+const keychainEntry = (service, account) => `the Keychain entry with service "${service}" and account "${account}"`;
+var KeychainError = class extends Error {
+	reason;
+	constructor(reason) {
+		super(`the Keychain read failed (${reason})`);
+		this.reason = reason;
+		this.name = "KeychainError";
+	}
+};
+async function keychainText(service, account) {
+	try {
+		return await run("security", [
+			"find-generic-password",
+			"-s",
+			service,
+			"-a",
+			account,
+			"-w"
+		]);
+	} catch (error) {
+		throw new KeychainError(missingTool(error) ? "unavailable" : error instanceof CommandError && error.code === "44" ? "missing" : "unreadable");
+	}
+}
+async function keychainKey(name, keychain) {
+	const source = keychainEntry(keychain.service, keychain.account);
+	let text;
+	try {
+		text = await keychainText(keychain.service, keychain.account);
+	} catch (error) {
+		const reason = error instanceof KeychainError ? error.reason : void 0;
+		throw new CredentialError(name, reason === "unavailable" ? "the macOS Keychain is not available on this machine" : reason === "missing" ? `${source} does not exist` : `${source} could not be read`);
+	}
+	return parsedKey(name, source, text);
+}
+async function privateKeyFor(name, identity) {
+	if (!isCI()) return keychainKey(name, identity.privateKey.keychain);
+	const { env } = identity.privateKey;
+	return parsedKey(name, `the environment variable ${env}`, fromEnv(name, env));
+}
+const keySource = (identity) => JSON.stringify(isCI() ? [
+	identity.appId,
+	"env",
+	identity.privateKey.env
+] : [
+	identity.appId,
+	"keychain",
+	identity.privateKey.keychain.service,
+	identity.privateKey.keychain.account
+]);
 function appJwt(appId, key) {
 	const seconds = Math.floor(Date.now() / 1e3);
 	const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -6072,15 +6109,10 @@ function createGitHubClient() {
 		}));
 	}
 	async function jwtFor(name, identity) {
-		const keyId = JSON.stringify([
-			isCI(),
-			identity.appId,
-			identity.privateKey
-		]);
-		const key = await remember(keys, keyId, () => privateKeyFor(name, identity));
+		const key = await remember(keys, keySource(identity), () => privateKeyFor(name, identity));
 		return appJwt(identity.appId, key);
 	}
-	const installationKey = (identity, owner) => `${identity.appId}:${owner.toLowerCase()}`;
+	const installationKey = (identity, owner) => `${keySource(identity)}:${owner.toLowerCase()}`;
 	function installationFor(name, identity, owner) {
 		return remember(installations, installationKey(identity, owner), async () => {
 			try {
@@ -6105,7 +6137,7 @@ function createGitHubClient() {
 		}
 	}
 	function appAuth(name, identity, owner, id) {
-		return () => fresh(`app:${identity.appId}:${id}`, async () => {
+		return () => fresh(`app:${keySource(identity)}:${id}`, async () => {
 			const answer = accessToken.safeParse(await mint(name, identity, owner, id));
 			const expiresAt = answer.success ? Date.parse(answer.data.expires_at) : NaN;
 			if (!answer.success || Number.isNaN(expiresAt)) throw new GitHubError(`${name}: GitHub's installation token answer is not usable`);
@@ -6134,7 +6166,7 @@ function createGitHubClient() {
 		};
 	}
 	function appLogin(name, identity) {
-		return () => remember(logins, `app:${identity.appId}`, async () => {
+		return () => remember(logins, `app:${keySource(identity)}`, async () => {
 			const answer = appAnswer.safeParse(await send(await jwtFor(name, identity), "GET", "/app"));
 			if (!answer.success) throw new GitHubError(`${name}: GitHub's App answer has no slug`);
 			return `${answer.data.slug}[bot]`;
@@ -12890,6 +12922,14 @@ function ownershipProblems(owner, settings) {
 	const rule = `must belong to ${owner}, whose ${settingsRepo} repository holds this file`;
 	return settings.boards.flatMap((board, index) => [...owned(board.owner) ? [] : [`boards[${index}].owner: the board ${rule}`], ...board.repos.flatMap((entry, repoIndex) => owned(entry.split("/")[0] ?? "") ? [] : [`boards[${index}].repos[${repoIndex}]: the repository ${rule}`])]);
 }
+function accountProblems(owner, settings) {
+	const own = owner.toLowerCase();
+	return Object.entries(settings.identities).flatMap(([name, identity]) => {
+		if (identity.mode !== "app") return [];
+		const [prefix, rest] = identity.privateKey.keychain.account.split("/");
+		return rest === void 0 || prefix === own ? [] : [`identities.${name}.privateKey.keychain.account: an account that names an owner must name ${own}, whose ${settingsRepo} repository holds this file, because another owner's Keychain entry holds that owner's App key. Use ${own}/<App name>, as init stores it`];
+	});
+}
 async function loadSettingsFromGitHub(owner, reader, ref) {
 	if (!login.safeParse(owner).success) throw new SettingsError("settings", ["owner: expected a GitHub user or organization login"]);
 	const badRef = ref === void 0 ? void 0 : refProblem(ref);
@@ -12901,7 +12941,7 @@ async function loadSettingsFromGitHub(owner, reader, ref) {
 		throw new SettingsError(source, ["the ref or the file does not exist"]);
 	}
 	const settings = parseSettings(text, source);
-	const problems = ownershipProblems(owner, settings);
+	const problems = [...ownershipProblems(owner, settings), ...accountProblems(owner, settings)];
 	if (problems.length > 0) throw new SettingsError(source, problems);
 	return settings;
 }

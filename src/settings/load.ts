@@ -171,6 +171,19 @@ function ownershipProblems(owner: string, settings: Settings): string[] {
 	]);
 }
 
+function accountProblems(owner: string, settings: Settings): string[] {
+	const own = owner.toLowerCase();
+	return Object.entries(settings.identities).flatMap(([name, identity]) => {
+		if (identity.mode !== "app") return [];
+		const [prefix, rest] = identity.privateKey.keychain.account.split("/");
+		return rest === undefined || prefix === own
+			? []
+			: [
+					`identities.${name}.privateKey.keychain.account: an account that names an owner must name ${own}, whose ${settingsRepo} repository holds this file, because another owner's Keychain entry holds that owner's App key. Use ${own}/<App name>, as init stores it`,
+				];
+	});
+}
+
 export async function loadSettingsFromGitHub(
 	owner: string,
 	reader: GitHubFileReader,
@@ -192,7 +205,10 @@ export async function loadSettingsFromGitHub(
 		throw new SettingsError(source, ["the ref or the file does not exist"]);
 	}
 	const settings = parseSettings(text, source);
-	const problems = ownershipProblems(owner, settings);
+	const problems = [
+		...ownershipProblems(owner, settings),
+		...accountProblems(owner, settings),
+	];
 	if (problems.length > 0) throw new SettingsError(source, problems);
 	return settings;
 }

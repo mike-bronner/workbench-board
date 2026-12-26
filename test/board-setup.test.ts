@@ -1087,6 +1087,152 @@ claims:
 		expectNoCredentialSource(result.text);
 		expect(result.text).not.toContain("missing-account");
 	});
+
+	it.each([
+		["after", ["watson", "holmes"]],
+		["before", ["holmes", "watson"]],
+	])(
+		"reports a role whose App shares its id with another role's but whose own key is missing as not resolving, %s the other role",
+		async (_, order) => {
+			const roleOf = {
+				watson: `  watson:
+    kind: build
+    identity: build-app
+    fallback: build-token
+    transitions: []`,
+				holmes: `  holmes:
+    kind: review
+    identity: review-app
+    fallback: build-token
+    transitions: []`,
+			};
+			const sharedApp = `
+identities:
+  build-app:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: build-app
+      env: BUILD_APP_KEY
+  review-app:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: workbench-board
+        account: review-app
+      env: REVIEW_APP_KEY
+  build-token:
+    mode: token
+    env: BUILD_TOKEN
+    login: jdoe-build
+roles:
+${order.map((role) => roleOf[role as keyof typeof roleOf]).join("\n")}
+claims:
+  staleAfterMinutes: 240
+`;
+			const { commands } = fake({
+				rest: {
+					[settingsRoute("acme")]: contents(settingsFile(acmeBoard, sharedApp)),
+					"GET /user": userRoute,
+					"GET /orgs/acme/installation": { status: 200, body: { id: 42 } },
+					"POST /app/installations/42/access_tokens": {
+						status: 201,
+						body: {
+							token: installationToken,
+							expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+						},
+					},
+					"GET /app": { status: 200, body: { slug: "acme-build" } },
+				},
+				graphql: {
+					...boardRoutes(completeBoard()),
+					ProjectId: projectReply("PVT_acme4"),
+				},
+			});
+
+			const result = await call("check_setup", { owner: "acme" });
+
+			const reports = Object.fromEntries(
+				result
+					.json()
+					.boards[0].roles.map((role: { name: string }) => [role.name, role]),
+			);
+			expect(reports).toEqual({
+				watson: {
+					name: "watson",
+					identity: "build-app",
+					resolves: true,
+					reads_board: true,
+					app_installed: true,
+				},
+				holmes: {
+					name: "holmes",
+					identity: null,
+					resolves: false,
+					reads_board: null,
+					app_installed: null,
+					app_error: "the identity of the holmes role is not available",
+					error: "the identity of holmes is not available",
+				},
+			});
+			expect(commands).toContain(
+				"security find-generic-password -s workbench-board -a review-app -w",
+			);
+			expectNoCredentialSource(result.text);
+			expect(result.text).not.toContain("review-app");
+		},
+	);
+
+	it("refuses settings that name another Keychain service before any Keychain read", async () => {
+		const otherService = `
+identities:
+  build-app:
+    mode: app
+    appId: 1002
+    privateKey:
+      keychain:
+        service: gh:github.com
+        account: build-app
+      env: BUILD_APP_KEY
+  build-token:
+    mode: token
+    env: BUILD_TOKEN
+    login: jdoe-build
+roles:
+  watson:
+    kind: build
+    identity: build-app
+    fallback: build-token
+    transitions: []
+claims:
+  staleAfterMinutes: 240
+`;
+		const { commands } = fake({
+			commands: {
+				...localCommands,
+				"security find-generic-password -s gh:github.com -a build-app -w": pem,
+			},
+			rest: {
+				[settingsRoute("acme")]: contents(
+					settingsFile(acmeBoard, otherService),
+				),
+				"GET /user": userRoute,
+			},
+		});
+
+		const result = await call("check_setup", { owner: "acme" });
+
+		expect(result.text).toContain(
+			'identities.build-app.privateKey.keychain.service: workbench-board reads App keys only from the Keychain service "workbench-board". Store the App\'s key there, as init does, and name that service',
+		);
+		expect(result.text).not.toContain("gh:github.com");
+		expect(commands.filter((entry) => entry.startsWith("security"))).toEqual(
+			[],
+		);
+	});
 });
 
 describe("setup_board", () => {
