@@ -118,6 +118,7 @@ function fake(
 		INPUT_CHORES: undefined,
 		"INPUT_FLARE-TOKEN": flareToken,
 		"INPUT_SETTINGS-REF": undefined,
+		INPUT_REPOSITORY: undefined,
 		CI: undefined,
 		WORKBENCH_BOARD_OWNERS: undefined,
 		...options.env,
@@ -950,9 +951,13 @@ describe("the board chore", () => {
 		},
 	});
 
-	function boarding(repos: Record<string, unknown[]>) {
+	function boarding(
+		repos: Record<string, unknown[]>,
+		env: Record<string, string | undefined> = {},
+		graphql: Record<string, Reply | Route> = {},
+	) {
 		return fake({
-			env: { INPUT_CHORES: "board" },
+			env: { INPUT_CHORES: "board", ...env },
 			graphql: {
 				ProjectId: ({ variables }) => ({
 					status: 200,
@@ -970,6 +975,7 @@ describe("the board chore", () => {
 					status: 200,
 					body: { data: { addProjectV2ItemById: { item: { id: "PVTI" } } } },
 				},
+				...graphql,
 			},
 		});
 	}
@@ -1187,6 +1193,220 @@ describe("the board chore", () => {
 		expect(printed()).toContain(
 			"board: acme#4: GitHub finds no project acme#4 that triage-token can read",
 		);
+	});
+
+	describe("limited to one repository", () => {
+		const settingsRead =
+			"GET /repos/acme/.github/contents/.workbench-board.yml";
+		const otherRepos = /acme\/(?:api|ops)/i;
+
+		const githubCalls = (calls: Call[]) =>
+			calls
+				.filter((call) => call.host === "api.github.com")
+				.map((call) => call.operation ?? `${call.method} ${call.path}`);
+
+		it("reads only that repository's open issues and adds the missing ones to the one board that serves it", async () => {
+			const { calls, operations } = boarding(
+				{
+					"acme/api": [openIssue(1, [])],
+					"acme/web": [openIssue(2, [])],
+					"acme/ops": [
+						openIssue(6, [projectItem("acme", 5)]),
+						openIssue(7, []),
+					],
+				},
+				{ INPUT_REPOSITORY: "acme/ops" },
+			);
+
+			expect(await runAction()).toBe(0);
+			expect(githubCalls(calls)).toEqual([
+				settingsRead,
+				"ProjectId",
+				"OpenIssues",
+				"AddProjectItem",
+			]);
+			expect(operations("ProjectId")).toEqual([
+				["ProjectId", expect.objectContaining({ owner: "acme", number: 5 })],
+			]);
+			expect(operations("OpenIssues", "AddProjectItem")).toEqual([
+				["OpenIssues", { owner: "acme", name: "ops", first: 100, after: null }],
+				["AddProjectItem", { project: "PVT_5", content: "I_7" }],
+			]);
+			expect(printed()).toBe(
+				[
+					"board: acme#5: acme/ops: read 2 open issues, added #7",
+					"board: added 1 issue",
+					"",
+				].join("\n"),
+			);
+		});
+
+		it("matches the repository in any letter case, and reads it as the settings name it", async () => {
+			const { operations } = boarding(
+				{ "acme/web": [openIssue(5, [])] },
+				{ INPUT_REPOSITORY: "ACME/Web" },
+			);
+
+			expect(await runAction()).toBe(0);
+			expect(operations("ProjectId", "OpenIssues", "AddProjectItem")).toEqual([
+				["ProjectId", expect.objectContaining({ number: 4 })],
+				["OpenIssues", { owner: "acme", name: "web", first: 100, after: null }],
+				["AddProjectItem", { project: "PVT_4", content: "I_5" }],
+			]);
+			expect(printed()).toBe(
+				"board: acme#4: acme/web: read 1 open issue, added #5\nboard: added 1 issue\n",
+			);
+		});
+
+		it.each<
+			[
+				string,
+				Record<string, string | undefined>,
+				Record<string, Reply>,
+				string,
+			]
+		>([
+			[
+				"the repository cannot be found",
+				{},
+				{ OpenIssues: { status: 200, body: { data: { repository: null } } } },
+				"board: acme#4: acme/web: GitHub finds no repository acme/web\n",
+			],
+			[
+				"an issue cannot be added",
+				{},
+				{
+					AddProjectItem: {
+						status: 200,
+						body: { errors: [{ message: "Refused" }] },
+					},
+				},
+				"board: acme#4: acme/web#5 was not added: GraphQL request failed: Refused\n",
+			],
+			[
+				"the board cannot be found",
+				{},
+				{
+					ProjectId: { status: 200, body: { data: { repositoryOwner: null } } },
+				},
+				"board: acme#4: GitHub finds no project acme#4 that triage-token can read\n",
+			],
+			[
+				"the triage identity's secret is missing",
+				{ TRIAGE_TOKEN: undefined },
+				{},
+				"board: acme#4: the identity of the lestrade role is not available\n",
+			],
+		])(
+			"names no other repository of the owner when %s",
+			async (_, env, graphql, line) => {
+				const { calls } = boarding(
+					{ "acme/web": [openIssue(5, [])] },
+					{ INPUT_REPOSITORY: "acme/web", ...env },
+					graphql,
+				);
+
+				expect(await runAction()).toBe(1);
+				expect(printed()).toContain(line);
+				expect(printed()).not.toMatch(otherRepos);
+				expect(
+					calls.some((call) =>
+						/(?:api|ops)/.test(JSON.stringify(call.variables)),
+					),
+				).toBe(false);
+			},
+		);
+
+		it.each([
+			["a name with no owner", "acme"],
+			["a path with three parts", "acme/web/issues"],
+			["an issue reference", "acme/web#5"],
+			["a second line", "acme/web\n::warning::injected"],
+			["a token", `ghp_${"Q9".repeat(18)}`],
+			["a dot path", "acme/.."],
+		])(
+			"refuses %s before it reads anything, without repeating it",
+			async (_, value) => {
+				const { calls } = fake({
+					env: { INPUT_CHORES: "board", INPUT_REPOSITORY: value },
+				});
+
+				expect(await runAction()).toBe(1);
+				expect(printed()).toBe(
+					"workbench-board: the repository input is not a repository as owner/name. Set it to the repository the run is for, from the github.repository context.\n",
+				);
+				expect(calls).toEqual([]);
+			},
+		);
+
+		it.each([
+			["a repository no board serves", "acme/other"],
+			["a served name under another owner", "globex/web"],
+			["a token-shaped name", `acme/ghp_${"Q9".repeat(18)}`],
+		])(
+			"reads only the settings and stops for %s, without repeating it",
+			async (_, value) => {
+				const { calls } = fake({
+					env: { INPUT_CHORES: "board", INPUT_REPOSITORY: value },
+				});
+
+				expect(await runAction()).toBe(1);
+				expect(printed()).toBe(
+					"workbench-board: no board in the settings of acme serves the repository input. Set it to a repository a board serves, or add that repository to the repos of a board.\n",
+				);
+				expect(githubCalls(calls)).toEqual([settingsRead]);
+			},
+		);
+
+		it.each([
+			["the default chores", undefined, "flare, claims"],
+			["board and claims", "board claims", "claims"],
+			["flare alone", "flare", "flare"],
+			["a chore named twice", "board claims, claims", "claims"],
+		])("refuses %s before it reads anything", async (_, chores, named) => {
+			const { calls } = fake({
+				env: { INPUT_CHORES: chores, INPUT_REPOSITORY: "acme/web" },
+			});
+
+			expect(await runAction()).toBe(1);
+			expect(printed()).toBe(
+				`workbench-board: the repository input limits only the board chore, and the chores input also names ${named}. Set chores to board, or remove the repository input.\n`,
+			);
+			expect(calls).toEqual([]);
+		});
+
+		it("prints no settings problem, which can name another repository, when the settings are not valid", async () => {
+			const { calls } = fake({
+				env: { INPUT_CHORES: "board", INPUT_REPOSITORY: "acme/web" },
+				settings: settingsFile('flare:\n  "acme/secret": "1001"\n'),
+			});
+
+			expect(await runAction()).toBe(1);
+			expect(printed()).toBe(
+				"workbench-board: the settings are not valid. A run with the repository input leaves out the problems, because they can name other repositories. A run without it, such as the scheduled chores run, prints them.\n",
+			);
+			expect(printed()).not.toMatch(/secret|acme\/(?:api|ops)/i);
+			expect(githubCalls(calls)).toEqual([settingsRead]);
+		});
+
+		it("still prints the settings problems on a run without the input", async () => {
+			fake({
+				env: { INPUT_CHORES: "board" },
+				settings: settingsFile('flare:\n  "acme/secret": "1001"\n'),
+			});
+
+			expect(await runAction()).toBe(1);
+			expect(printed()).toContain('flare."acme/secret"');
+		});
+
+		it("reads every served repository when the input is blank", async () => {
+			const { operations } = boarding({}, { INPUT_REPOSITORY: "  " });
+
+			expect(await runAction()).toBe(0);
+			expect(
+				operations("OpenIssues").map(([, variables]) => variables.name),
+			).toEqual(["api", "web", "ops"]);
+		});
 	});
 });
 
@@ -1536,6 +1756,7 @@ describe("the committed action bundle", () => {
 			"chores",
 			"flare-token",
 			"settings-ref",
+			"repository",
 		]);
 	});
 
@@ -1577,6 +1798,37 @@ describe("the committed action bundle", () => {
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
 		}
+	});
+
+	it("documents a workflow that limits the board chore to the repository of a new issue", () => {
+		const readme = readFileSync(new URL("README.md", root), "utf8");
+		const section = readme.slice(
+			readme.indexOf("## Run the chores as a GitHub Action"),
+		);
+		const workflows = [...section.matchAll(/```yaml\n([\s\S]*?)```/g)].map(
+			(match) => parse(match[1] ?? "") as Record<string, unknown>,
+		);
+		const example = workflows.find((entry) =>
+			Object.hasOwn((entry.on ?? {}) as object, "issues"),
+		) as {
+			on: { issues: { types: string[] } };
+			concurrency: { group: string; "cancel-in-progress"?: boolean };
+			jobs: Record<string, { steps: { uses?: string; with?: object }[] }>;
+		};
+
+		expect(example).toBeDefined();
+		expect(example.on.issues.types).toEqual(["opened"]);
+		expect(example.concurrency.group).toContain(`\${{ github.repository }}`);
+		expect(example.concurrency["cancel-in-progress"] ?? false).toBe(false);
+		const step = Object.values(example.jobs)
+			.flatMap((job) => job.steps)
+			.find((entry) => entry.uses?.startsWith("mike-bronner/workbench-board@"));
+		const given = (step?.with ?? {}) as Record<string, unknown>;
+		expect(
+			Object.keys(given).filter((name) => !Object.hasOwn(action.inputs, name)),
+		).toEqual([]);
+		expect(given.chores).toBe("board");
+		expect(given.repository).toBe(`\${{ github.repository }}`);
 	});
 
 	it("is a file the installed package leaves out", () => {

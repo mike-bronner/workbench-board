@@ -5770,6 +5770,49 @@ const settingsSchema = strictObject({
 	}
 	for (const [project, fullName] of Object.entries(settings.flare)) if (!served.has(fullName.toLowerCase())) issue(["flare", project], "no board serves this repository");
 }, { when: (payload) => payload.issues.length === 0 });
+// src/board/model.ts
+var BoardError = class extends Error {
+	constructor(message) {
+		super(message);
+		this.name = "BoardError";
+	}
+};
+const itemKeyPattern = /^([^/#\s]+\/[^/#\s]+)#([1-9]\d{0,9})$/;
+function parseItemKey(key) {
+	const match = itemKeyPattern.exec(key);
+	const number = Number(match?.[2]);
+	if (match?.[1] === void 0 || !repo.safeParse(match[1]).success || !Number.isSafeInteger(number)) throw new BoardError("an item is named as owner/repo#number");
+	const [owner = "", name = ""] = match[1].split("/");
+	return {
+		repo: match[1],
+		owner,
+		name,
+		number
+	};
+}
+function itemKey(repository, number) {
+	return `${repository}#${number}`;
+}
+function boardLabel(board) {
+	return `${board.owner}#${board.number}`;
+}
+const same = (left, right) => left.toLowerCase() === right.toLowerCase();
+function servesRepo(board, repository) {
+	return board.config.repos.some((entry) => same(entry, repository));
+}
+function isBoard(board, owner, number) {
+	return same(board.owner, owner) && board.number === number;
+}
+function stateOf(board, column) {
+	if (column === null) return statesOf(board)[0] ?? null;
+	return Object.entries(board.config.statuses).find(([, name]) => same(name, column))?.[0] ?? null;
+}
+function claimIsFresh(board, claimedAt) {
+	return !(Date.now() - Date.parse(claimedAt ?? "") > board.settings.claims.staleAfterMinutes * 6e4);
+}
+function statesOf(board) {
+	return Object.keys(board.config.statuses);
+}
 // src/settings/secrets.ts
 const distinctPatterns = [
 	["a GitHub token", /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}/],
@@ -12945,49 +12988,6 @@ async function loadSettingsFromGitHub(owner, reader, ref) {
 	if (problems.length > 0) throw new SettingsError(source, problems);
 	return settings;
 }
-// src/board/model.ts
-var BoardError = class extends Error {
-	constructor(message) {
-		super(message);
-		this.name = "BoardError";
-	}
-};
-const itemKeyPattern = /^([^/#\s]+\/[^/#\s]+)#([1-9]\d{0,9})$/;
-function parseItemKey(key) {
-	const match = itemKeyPattern.exec(key);
-	const number = Number(match?.[2]);
-	if (match?.[1] === void 0 || !repo.safeParse(match[1]).success || !Number.isSafeInteger(number)) throw new BoardError("an item is named as owner/repo#number");
-	const [owner = "", name = ""] = match[1].split("/");
-	return {
-		repo: match[1],
-		owner,
-		name,
-		number
-	};
-}
-function itemKey(repository, number) {
-	return `${repository}#${number}`;
-}
-function boardLabel(board) {
-	return `${board.owner}#${board.number}`;
-}
-const same = (left, right) => left.toLowerCase() === right.toLowerCase();
-function servesRepo(board, repository) {
-	return board.config.repos.some((entry) => same(entry, repository));
-}
-function isBoard(board, owner, number) {
-	return same(board.owner, owner) && board.number === number;
-}
-function stateOf(board, column) {
-	if (column === null) return statesOf(board)[0] ?? null;
-	return Object.entries(board.config.statuses).find(([, name]) => same(name, column))?.[0] ?? null;
-}
-function claimIsFresh(board, claimedAt) {
-	return !(Date.now() - Date.parse(claimedAt ?? "") > board.settings.claims.staleAfterMinutes * 6e4);
-}
-function statesOf(board) {
-	return Object.keys(board.config.statuses);
-}
 // src/tools/respond.ts
 function safeMessage(error) {
 	if (error instanceof CredentialError) return error.role === void 0 ? `the credentials of ${error.identity} are not available` : `the identity of the ${error.role} role is not available`;
@@ -14230,6 +14230,18 @@ const input = (name) => process.env[`INPUT_${name}`]?.trim() ?? "";
 function log(line) {
 	process.stdout.write(`${line}\n`);
 }
+function limitedTo(boards, repository) {
+	return boards.flatMap((board) => {
+		const repos = board.config.repos.filter((entry) => same(entry, repository));
+		return repos.length === 0 ? [] : [{
+			...board,
+			config: {
+				...board.config,
+				repos
+			}
+		}];
+	});
+}
 async function runAction() {
 	const owner = input("OWNER");
 	if (owner === "") {
@@ -14243,6 +14255,18 @@ async function runAction() {
 		log(`workbench-board: no chore is named ${unknown.join(", ")}. The chores are ${Object.keys(chores).join(", ")}.`);
 		return 1;
 	}
+	const repository = input("REPOSITORY");
+	if (repository !== "") {
+		if (!repo.safeParse(repository).success) {
+			log("workbench-board: the repository input is not a repository as owner/name. Set it to the repository the run is for, from the github.repository context.");
+			return 1;
+		}
+		const unlimited = [...new Set(selected)].filter((entry) => entry !== "board");
+		if (unlimited.length > 0) {
+			log(`workbench-board: the repository input limits only the board chore, and the chores input also names ${unlimited.join(", ")}. Set chores to board, or remove the repository input.`);
+			return 1;
+		}
+	}
 	const ref = input("SETTINGS-REF");
 	const client = createGitHubClient();
 	let run;
@@ -14255,8 +14279,13 @@ async function runAction() {
 		}
 		const { settings } = first;
 		if (ref !== "") log(`workbench-board: read the settings from ${first.source}`);
+		const served = repository === "" ? boards : limitedTo(boards, repository);
+		if (served.length === 0) {
+			log(`workbench-board: no board in the settings of ${owner} serves the repository input. Set it to a repository a board serves, or add that repository to the repos of a board.`);
+			return 1;
+		}
 		run = {
-			boards,
+			boards: served,
 			settings,
 			role: triageRole(settings),
 			client,
@@ -14264,7 +14293,7 @@ async function runAction() {
 			log
 		};
 	} catch (error) {
-		log(`workbench-board: ${reason(error)}`);
+		log(`workbench-board: ${repository !== "" && error instanceof SettingsError ? "the settings are not valid. A run with the repository input leaves out the problems, because they can name other repositories. A run without it, such as the scheduled chores run, prints them." : reason(error)}`);
 		return 1;
 	}
 	let ok = true;

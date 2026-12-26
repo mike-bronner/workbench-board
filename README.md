@@ -576,6 +576,7 @@ Inputs:
 - `chores` names the chores to run, separated by commas or spaces. It runs all three by default.
 - `flare-token` is a Flare personal access token with the read scope. When the settings map a Flare project, the `flare` chore fails without it.
 - `settings-ref` is a branch, tag or commit of the owner's `.github` repository to read the settings from, to verify them before they are merged. The run then prints which ref it read. It reads the default branch by default. See [Verify settings before merging](#verify-settings-before-merging).
+- `repository` limits the `board` chore to one repository, as `owner/name`, in any letter case. The run then reads only that repository's open issues, adds the missing ones to the board that serves it, and names no other repository in its log. Set `chores: board` with it, because the `flare` and `claims` chores cannot be limited. A value that is not `owner/name`, or that comes with another chore, stops the run before it reads anything. A value that names a repository no board serves stops the run after the settings read. In each case the log says what to change and does not repeat the value. An empty value counts as no input, so the run reads every repository the settings serve.
 
 The settings name each identity's environment variable, and the workflow sets each one from an Actions secret. The settings reader reads `GITHUB_TOKEN`. No output names a secret, or the environment variable or input that holds one. Flare's own error messages are never shown, only its status code.
 
@@ -609,6 +610,37 @@ jobs:
 The schedule asks for four runs an hour, at minutes away from the start of the hour and its quarters, when GitHub's scheduler is most loaded. GitHub can start a scheduled run late, or skip it. `workflow_dispatch` lets you start a run by hand, such as with `gh workflow run`.
 
 To run the chores at different times, give each its own job or workflow, and name its chores, such as `chores: claims`.
+
+To add a new issue to its board right away, without waiting for the schedule, start the `board` chore for that issue's repository when the issue is opened. Such a run reads one repository, so it uses less of the App's hourly API limit than a run over all of them. Pass the repository from the `github.repository` context, never from text in the issue. The run's `GITHUB_TOKEN` must be able to read the settings in the owner's `.github` repository, and the repository needs the same identity secrets as the scheduled workflow. The concurrency group keeps two runs for the same repository from overlapping, so they do not read and add the same issues at once. A new run waits until the running one finishes, and GitHub drops a waiting run when a newer one queues. The group prevents overlap, but it does not limit the number of runs. No issue is lost, because each run reads the repository's open issues again. An example for the owner `acme`:
+
+```yaml
+name: Add new issues to the board
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-chore-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  board:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mike-bronner/workbench-board@v1
+        with:
+          owner: acme
+          chores: board
+          repository: ${{ github.repository }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILD_APP_KEY: ${{ secrets.BUILD_APP_KEY }}
+          BUILD_TOKEN: ${{ secrets.BUILD_TOKEN }}
+```
 
 ## Develop
 
